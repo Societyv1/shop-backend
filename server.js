@@ -117,9 +117,14 @@ const announcementSchema = new mongoose.Schema({
 
 const orderSchema = new mongoose.Schema({
   userId: mongoose.Schema.Types.ObjectId,
+  orderCode: { type: String, unique: true, sparse: true, index: true },
   productName: String, price: Number, licenseKey: { type: String, default: null },
   apiOrderNo: { type: String, default: null },
   status: { type: String, enum: ['pending', 'completed'], default: 'pending' },
+  ticketClaimed: { type: Boolean, default: false },
+  claimedAt: { type: Date, default: null },
+  claimedByDiscordId: { type: String, default: null },
+  claimedTicketId: { type: String, default: null },
   startAt: { type: Date, default: null },   // 🔥 เพิ่มเวลาเริ่มเช่า
   expiresAt: { type: Date, default: null }, // 🔥 เพิ่มเวลาหมดอายุ
   createdAt: { type: Date, default: Date.now }
@@ -801,8 +806,11 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     user.balance -= price;
     await user.save();
 
+    const newOrderCode = 'SOC-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+
     const order = new Order({ 
       userId: user._id, 
+      orderCode: newOrderCode,
       productName, 
       price, 
       licenseKey: assignedKey, 
@@ -819,13 +827,97 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     const buyerName = user.username.length > 4 ? user.username.substring(0, 2) + '****' + user.username.slice(-2) : user.username.substring(0, 1) + '***';
     io.emit('productSold', { productId: product._id, productName: product.name, newSoldCount: product.soldCount, productImage: product.image, buyerName: buyerName, time: new Date().toLocaleString('th-TH') });
 
-    let discordMsg = `**รหัสคำสั่งซื้อ:** \`#${order._id}\`\n**ผู้ซื้อ:** ${user.username}#${user.tag || '0000'}\n**สินค้า:** ${productName}\n**ราคา:** ฿${price.toFixed(2)}`;
+    let discordMsg = `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ผู้ซื้อ:** ${user.username}#${user.tag || '0000'}\n**สินค้า:** ${productName}\n**ราคา:** ฿${price.toFixed(2)}`;
     if (assignedKey) discordMsg += `\n**ข้อมูลจัดส่ง:** \`${assignedKey}\``;
     sendDiscordAlert("🛒 ออเดอร์ใหม่เข้าแล้ว!", discordMsg, 16766720);
 
-    res.json({ message: 'สั่งซื้อสำเร็จ', orderId: order._id, licenseKey: assignedKey, newBalance: user.balance });
+    res.json({ message: 'สั่งซื้อสำเร็จ', orderId: order._id, orderCode: order.orderCode, licenseKey: assignedKey, newBalance: user.balance });
   } catch (err) {
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการสั่งซื้อ' });
+  }
+});
+
+// ==========================================
+// 🎫 API ตรวจสอบและเคลมรหัสคำสั่งซื้อใหม่เข้าเว็บ Ticket (กันลูกค้าเก่าใช้ซ้ำ)
+// ==========================================
+const ORDER_CODE_REGEX = /^SOC-[A-F0-9]{8}$/;
+
+app.get('/api/orders/check-claim', async (req, res) => {
+  try {
+    const code = String(req.query.code || '').trim().toUpperCase();
+    if (!ORDER_CODE_REGEX.test(code)) {
+      return res.status(400).json({ ok: false, message: 'รหัสคำสั่งซื้อไม่ถูกต้อง หรือเป็นคำสั่งซื้อเก่าก่อนเปลี่ยนระบบ' });
+    }
+    const order = await Order.findOne({ orderCode: code, status: 'completed' }).lean();
+    if (!order) {
+      return res.status(404).json({ ok: false, message: 'ไม่พบรหัสคำสั่งซื้อนี้ในระบบ' });
+    }
+    if (order.ticketClaimed) {
+      return res.status(409).json({ ok: false, message: 'รหัสคำสั่งซื้อนี้ถูกใช้รับสินค้าและรับยศไปแล้ว' });
+    }
+    return res.json({
+      ok: true,
+      order: {
+        orderCode: order.orderCode,
+        productName: order.productName,
+        price: order.price,
+        createdAt: order.createdAt
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: 'เกิดข้อผิดพลาดในการตรวจสอบคำสั่งซื้อ' });
+  }
+});
+
+app.post('/api/orders/claim-ticket', async (req, res) => {
+  try {
+    const code = String(req.body?.orderCode || '').trim().toUpperCase();
+    const discordId = String(req.body?.discordId || '').trim();
+    const ticketId = String(req.body?.ticketId || '').trim();
+
+    if (!ORDER_CODE_REGEX.test(code)) {
+      return res.status(400).json({ ok: false, message: 'รหัสคำสั่งซื้อไม่ถูกต้อง หรือเป็นคำสั่งซื้อเก่าก่อนเปลี่ยนระบบ' });
+    }
+    if (!discordId) {
+      return res.status(400).json({ ok: false, message: 'ไม่พบข้อมูล Discord ID ผู้รับสินค้า' });
+    }
+
+    const claimed = await Order.findOneAndUpdate(
+      {
+        orderCode: code,
+        status: 'completed',
+        ticketClaimed: { $ne: true }
+      },
+      {
+        $set: {
+          ticketClaimed: true,
+          claimedAt: new Date(),
+          claimedByDiscordId: discordId,
+          claimedTicketId: ticketId || null
+        }
+      },
+      { new: true }
+    );
+
+    if (!claimed) {
+      const existing = await Order.findOne({ orderCode: code }).lean();
+      if (existing && existing.ticketClaimed) {
+        return res.status(409).json({ ok: false, message: 'รหัสคำสั่งซื้อนี้ถูกใช้รับสินค้าและรับยศไปแล้ว' });
+      }
+      return res.status(404).json({ ok: false, message: 'ไม่พบรหัสคำสั่งซื้อนี้ในระบบ' });
+    }
+
+    return res.json({
+      ok: true,
+      order: {
+        orderCode: claimed.orderCode,
+        productName: claimed.productName,
+        price: claimed.price,
+        createdAt: claimed.createdAt
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: 'เกิดข้อผิดพลาดในการยืนยันรับสินค้า' });
   }
 });
 

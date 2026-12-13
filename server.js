@@ -725,6 +725,45 @@ app.get('/api/products/:id/rental-rates', verifyToken, async (req, res) => {
   }
 });
 
+// 🔥 ดึงรายการสั่งซื้อล่าสุดแบบ Real-time สำหรับหน้าแรก (ซ่อนชื่อผู้ใช้บางส่วนเพื่อความเป็นส่วนตัว)
+app.get('/api/recent-orders', async (req, res) => {
+  try {
+    const recentOrders = await Order.find({ status: 'completed' })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean();
+
+    const userIds = [...new Set(recentOrders.map(o => o.userId).filter(Boolean))];
+    const users = await User.find({ _id: { $in: userIds } }).select('username').lean();
+    const userMap = {};
+    users.forEach(u => { userMap[String(u._id)] = u.username; });
+
+    const productNames = [...new Set(recentOrders.map(o => o.productName).filter(Boolean))];
+    const prods = await Product.find({ name: { $in: productNames } }).select('name image').lean();
+    const prodImgMap = {};
+    prods.forEach(p => { prodImgMap[p.name] = p.image; });
+
+    const formatted = recentOrders.map(o => {
+      const rawName = userMap[String(o.userId)] || 'Member';
+      const maskedName = rawName.length > 4
+        ? rawName.substring(0, 2) + '****' + rawName.slice(-2)
+        : rawName.substring(0, 1) + '***';
+      return {
+        _id: o._id,
+        productName: o.productName,
+        buyerName: maskedName,
+        image: prodImgMap[o.productName] || '/images/5.jpg',
+        createdAt: o.createdAt,
+        tag: 'ซื้อแล้ว'
+      };
+    });
+
+    res.json(formatted);
+  } catch (err) {
+    res.status(500).json({ message: 'Error loading recent orders' });
+  }
+});
+
 app.get('/api/orders', verifyToken, async (req, res) => {
   res.json(await Order.find({ userId: req.userId }).sort({ createdAt: -1 }));
 });

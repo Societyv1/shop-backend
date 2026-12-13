@@ -26,10 +26,10 @@ const io = new Server(server, {
   }
 });
 
-const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL || '';
-const JWT_SECRET = process.env.JWT_SECRET;
-const EMAIL_USER = process.env.EMAIL_USER || '';
-const EMAIL_PASS = process.env.EMAIL_PASS || '';
+const DISCORD_WEBHOOK_URL = (process.env.DISCORD_WEBHOOK_URL || '').trim();
+const JWT_SECRET = (process.env.JWT_SECRET || '').trim();
+const EMAIL_USER = (process.env.EMAIL_USER || '').trim();
+const EMAIL_PASS = (process.env.EMAIL_PASS || '').replace(/\s+/g, '');
 
 if (!JWT_SECRET) {
   console.warn('⚠️ [SECURITY WARNING] ยังไม่ได้ตั้งค่า JWT_SECRET ใน Environment Variables!');
@@ -44,13 +44,17 @@ if (!EMAIL_USER || !EMAIL_PASS) {
 async function sendDiscordAlert(title, description, color) {
   if (!DISCORD_WEBHOOK_URL || !DISCORD_WEBHOOK_URL.startsWith('http')) return;
   try {
-    await fetch(DISCORD_WEBHOOK_URL, {
+    const res = await fetch(DISCORD_WEBHOOK_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         embeds: [{ title: title, description: description, color: color, timestamp: new Date().toISOString() }]
       })
     });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.error(`❌ Discord Webhook Error (${res.status}):`, errText);
+    }
   } catch (err) { 
     console.log("ส่ง Discord ไม่สำเร็จ:", err.message); 
   }
@@ -325,7 +329,10 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 
     await transporter.sendMail(mailOptions);
     res.json({ success: true, message: 'ส่งรหัส OTP ไปที่อีเมลแล้ว!' });
-  } catch (err) { res.status(500).json({ message: 'เกิดข้อผิดพลาดในการส่งอีเมล' }); }
+  } catch (err) {
+    console.error('❌ OTP Email Error:', err.code || '', err.message);
+    res.status(500).json({ message: `เกิดข้อผิดพลาดในการส่งอีเมล (${err.code || 'SMTP_ERROR'})` });
+  }
 });
 
 app.post('/api/auth/reset-password', async (req, res) => {

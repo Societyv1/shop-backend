@@ -26,7 +26,20 @@ const io = new Server(server, {
   }
 });
 
-const DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1496014887032455188/QdbT0wpiTu5Wjgg59sptb9aTb4X3VioQUcOyaMxHfMvwZnAWwxLSwdv276AIRu8cMwSn";
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL || '';
+const JWT_SECRET = process.env.JWT_SECRET;
+const EMAIL_USER = process.env.EMAIL_USER || '';
+const EMAIL_PASS = process.env.EMAIL_PASS || '';
+
+if (!JWT_SECRET) {
+  console.warn('⚠️ [SECURITY WARNING] ยังไม่ได้ตั้งค่า JWT_SECRET ใน Environment Variables!');
+}
+if (!DISCORD_WEBHOOK_URL) {
+  console.warn('ℹ️ ยังไม่ได้ตั้งค่า DISCORD_WEBHOOK_URL (การแจ้งเตือน Discord จะถูกปิดชั่วคราว)');
+}
+if (!EMAIL_USER || !EMAIL_PASS) {
+  console.warn('ℹ️ ยังไม่ได้ตั้งค่า EMAIL_USER / EMAIL_PASS (ระบบส่ง OTP อีเมลจะถูกปิดชั่วคราว)');
+}
 
 async function sendDiscordAlert(title, description, color) {
   if (!DISCORD_WEBHOOK_URL || !DISCORD_WEBHOOK_URL.startsWith('http')) return;
@@ -149,7 +162,8 @@ const verifyToken = (req, res, next) => {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ message: 'ไม่พบ token' });
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key');
+    if (!JWT_SECRET) return res.status(500).json({ message: 'ระบบยังไม่ได้ตั้งค่า JWT_SECRET' });
+    const decoded = jwt.verify(token, JWT_SECRET);
     req.userId = decoded.id;
     next();
   } catch (err) { res.status(401).json({ message: 'Token ไม่ถูกต้อง' }); }
@@ -184,8 +198,8 @@ app.post('/api/admin/products/:id/pin', verifyToken, verifyAdmin, async (req, re
 const transporter = nodemailer.createTransport({
   service: 'gmail',
   auth: {
-    user: 'guuter.11p@gmail.com', 
-    pass: 'vwvaqhiwxcyqzhtp' 
+    user: EMAIL_USER,
+    pass: EMAIL_PASS
   }
 });
 
@@ -267,7 +281,7 @@ app.post('/api/auth/signup', async (req, res) => {
 
     sendDiscordAlert("✨ สมาชิกใหม่เข้าร่วมร้าน!", `**Username:** ${username}#${tag}\n**Email:** ${email}`, 3066993);
 
-    const token = jwt.sign({ id: newUser._id }, process.env.JWT_SECRET || 'your-secret-key');
+    const token = jwt.sign({ id: newUser._id }, JWT_SECRET);
     res.json({ token, user: newUser });
   } catch (err) { res.status(500).json({ message: 'เกิดข้อผิดพลาดในการสมัครสมาชิก (อาจมีชื่อซ้ำ)' }); }
 });
@@ -277,7 +291,7 @@ app.post('/api/auth/login', async (req, res) => {
     const { username, password } = req.body;
     const user = await User.findOne({ username });
     if (!user || !(await bcrypt.compare(password, user.password))) return res.status(400).json({ message: 'ข้อมูลไม่ถูกต้อง' });
-    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET || 'your-secret-key');
+    const token = jwt.sign({ id: user._id }, JWT_SECRET);
     res.json({ token, user });
   } catch (err) { res.status(500).json({ message: 'เกิดข้อผิดพลาดในการเข้าสู่ระบบ' }); }
 });
@@ -294,7 +308,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     await user.save();
 
     const mailOptions = {
-      from: '"SOCIETYxSHOP" <guuter.11p@gmail.com>', 
+      from: `"SOCIETYxSHOP" <${EMAIL_USER}>`, 
       to: user.email,
       subject: 'รหัสผ่านใหม่ (OTP) สำหรับ SOCIETYxSHOP',
       html: `
@@ -772,9 +786,9 @@ app.post('/api/orders', verifyToken, async (req, res) => {
   try {
     const crypto = require('crypto');
     const user = await User.findById(req.userId);
-    const { productId, productName, price, durationDays } = req.body;
+    if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
 
-    if (user.balance < price) return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
+    const { productId, productName, durationDays } = req.body;
 
     let product = null;
     if (productId) product = await Product.findById(productId);
@@ -782,6 +796,47 @@ app.post('/api/orders', verifyToken, async (req, res) => {
 
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้าในระบบ' });
 
+    // 🛡️ คำนวณราคาจริงที่ฝั่ง Backend เสมอ (ห้ามเชื่อค่า price จากหน้าบ้าน)
+    let finalPrice = Number(product.price);
+    const parsedDurationDays = durationDays ? parseInt(durationDays, 10) : null;
+
+    if (product.is499k && parsedDurationDays) {
+      if (!Number.isFinite(parsedDurationDays) || parsedDurationDays <= 0) {
+        return res.status(400).json({ message: 'จำนวนวันเช่าไม่ถูกต้อง' });
+      }
+      const rateRes = await fetch(`https://store.499k-network.com/api/v1/products/${product.apiProductId}/availability`, {
+        headers: { 'Authorization': `Bearer ${process.env.API_499K_KEY}` }
+      });
+      const rateJson = await rateRes.json();
+      if (!rateJson.success || !rateJson.data || !Array.isArray(rateJson.data.accounts) || rateJson.data.accounts.length === 0) {
+        return res.status(400).json({ message: 'ไม่มีคิวเช่าว่างในขณะนี้' });
+      }
+      const availableAccount = rateJson.data.accounts.find(acc => {
+        if (acc.available === false || acc.available === 'false' || acc.status === 'rented') return false;
+        if (acc.available_at && new Date(acc.available_at) > new Date()) return false;
+        return true;
+      });
+      if (!availableAccount || !availableAccount.rates || !availableAccount.rates[String(parsedDurationDays)]) {
+        return res.status(400).json({ message: 'ไม่พบเรทราคาเช่าสำหรับจำนวนวันที่เลือก หรือคิวเต็มแล้ว' });
+      }
+      const rateData = availableAccount.rates[String(parsedDurationDays)];
+      const rawPrice = Number(rateData.web_price || rateData.price);
+      let profit = 15;
+      if (rawPrice >= 150) profit = 50;
+      else if (rawPrice >= 80) profit = 30;
+      else if (rawPrice >= 40) profit = 20;
+      finalPrice = Math.ceil((rawPrice + profit) / 10) * 10;
+    }
+
+    if (!Number.isFinite(finalPrice) || finalPrice < 0) {
+      return res.status(400).json({ message: 'ราคาสินค้าในระบบไม่ถูกต้อง กรุณาติดต่อแอดมิน' });
+    }
+
+    if (user.balance < finalPrice) {
+      return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
+    }
+
+    const safeProductName = product.name;
     let assignedKey = null;
     let apiOrderNo = null; 
     let orderStartAt = null;
@@ -791,9 +846,9 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       const refUUID = crypto.randomUUID();
       let payload499k = { product_id: product.apiProductId, ref: refUUID };
       
-      if (durationDays) {
+      if (parsedDurationDays) {
         payload499k.type = 'rental';
-        payload499k.duration_days = parseInt(durationDays);
+        payload499k.duration_days = parsedDurationDays;
         
         const now = new Date();
         now.setMinutes(now.getMinutes() >= 30 ? 30 : 0, 0, 0);
@@ -812,7 +867,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       // 🔥 ถ้า 499K ตีกลับว่าพัง / เต็ม / หรือ Error ใดๆ ให้ดีดออกทันที (เงินลูกค้าจะไม่ถูกหักสักบาท!)
       if (!apiData.success) {
         if (apiData.error?.code === 'INSUFFICIENT_BALANCE') {
-          sendDiscordAlert("🚨 ฉุกเฉิน! เงินทุน 499K หมด!", `บอสครับ! ลูกค้าชื่อ ${user.username} พยายามซื้อ **${productName}** แต่เงินทุนในเว็บ 499K ไม่พอตัด!`, 16711680); 
+          sendDiscordAlert("🚨 ฉุกเฉิน! เงินทุน 499K หมด!", `บอสครับ! ลูกค้าชื่อ ${user.username} พยายามซื้อ **${safeProductName}** แต่เงินทุนในเว็บ 499K ไม่พอตัด!`, 16711680); 
           return res.status(400).json({ message: `ระบบขัดข้องชั่วคราว (แจ้งแอดมินแล้ว) กรุณาลองใหม่ภายหลัง` });
         }
         return res.status(400).json({ message: `❌ 499K: ${apiData.error?.message || 'สั่งซื้อล้มเหลว'}` });
@@ -835,23 +890,29 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       product.apiStock = Math.max(0, product.apiStock - 1);
     }
     
-    else if (productName.toUpperCase().includes('CMD')) {
-      const keyRecord = await Key.findOneAndUpdate({ productName: productName, isUsed: false }, { isUsed: true, usedBy: user.username }, { new: true });
+    else if (safeProductName.toUpperCase().includes('CMD')) {
+      const keyRecord = await Key.findOneAndUpdate({ productName: safeProductName, isUsed: false }, { isUsed: true, usedBy: user.username }, { new: true });
       if (!keyRecord) return res.status(400).json({ message: '❌ คีย์หมดสต๊อก!' });
       assignedKey = keyRecord.keyText;
     }
 
-    // 🔥 พอยืนยันแล้วว่า 499K หรือคีย์พร้อมใช้งานจริงๆ ค่อยทำการหักเงินและบันทึกลงฐานข้อมูล!
-    user.balance -= price;
-    await user.save();
+    // 🔥 หักเงินแบบ Atomic กันยิงสั่งซื้อพร้อมกัน (Race Condition)
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: req.userId, balance: { $gte: finalPrice } },
+      { $inc: { balance: -finalPrice } },
+      { new: true }
+    );
+    if (!updatedUser) {
+      return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
+    }
 
     const newOrderCode = 'SOC-' + crypto.randomBytes(4).toString('hex').toUpperCase();
 
     const order = new Order({ 
-      userId: user._id, 
+      userId: updatedUser._id, 
       orderCode: newOrderCode,
-      productName, 
-      price, 
+      productName: safeProductName, 
+      price: finalPrice, 
       licenseKey: assignedKey, 
       apiOrderNo: apiOrderNo, 
       status: 'completed',
@@ -863,14 +924,14 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     product.soldCount += 1;
     await product.save();
 
-    const buyerName = user.username.length > 4 ? user.username.substring(0, 2) + '****' + user.username.slice(-2) : user.username.substring(0, 1) + '***';
+    const buyerName = updatedUser.username.length > 4 ? updatedUser.username.substring(0, 2) + '****' + updatedUser.username.slice(-2) : updatedUser.username.substring(0, 1) + '***';
     io.emit('productSold', { productId: product._id, productName: product.name, newSoldCount: product.soldCount, productImage: product.image, buyerName: buyerName, time: new Date().toLocaleString('th-TH') });
 
-    let discordMsg = `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ผู้ซื้อ:** ${user.username}#${user.tag || '0000'}\n**สินค้า:** ${productName}\n**ราคา:** ฿${price.toFixed(2)}`;
+    let discordMsg = `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ผู้ซื้อ:** ${updatedUser.username}#${updatedUser.tag || '0000'}\n**สินค้า:** ${safeProductName}\n**ราคา:** ฿${finalPrice.toFixed(2)}`;
     if (assignedKey) discordMsg += `\n**ข้อมูลจัดส่ง:** \`${assignedKey}\``;
     sendDiscordAlert("🛒 ออเดอร์ใหม่เข้าแล้ว!", discordMsg, 16766720);
 
-    res.json({ message: 'สั่งซื้อสำเร็จ', orderId: order._id, orderCode: order.orderCode, licenseKey: assignedKey, newBalance: user.balance });
+    res.json({ message: 'สั่งซื้อสำเร็จ', orderId: order._id, orderCode: order.orderCode, licenseKey: assignedKey, newBalance: updatedUser.balance });
   } catch (err) {
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการสั่งซื้อ' });
   }

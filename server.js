@@ -943,6 +943,12 @@ app.post('/api/refill/redeem-code', verifyToken, async (req, res) => {
         return res.status(400).json({ message: '❌ โค้ดส่วนลดนี้ถูกใช้งานครบจำนวนสิทธิ์แล้ว' });
       }
       const label = coupon.discountType === 'percent' ? `ลด ${coupon.discountValue}%` : `ลด ฿${coupon.discountValue}`;
+      const redeemer = await User.findById(req.userId).select('username tag').lean();
+      sendDiscordAlert(
+        "🎟️ ลูกค้ากรอกเก็บโค้ดส่วนลด!",
+        `**ผู้ใช้:** ${redeemer ? `${redeemer.username}#${redeemer.tag || '0000'}` : req.userId}\n**โค้ด:** \`${coupon.code}\` (${label})\n**สิทธิ์ที่ใช้ไปแล้ว:** ${coupon.usedCount}/${coupon.maxUses}`,
+        16753920
+      );
       return res.json({
         success: true,
         type: 'discount_coupon',
@@ -1746,8 +1752,19 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     }
 
     let discordMsg = `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ผู้ซื้อ:** ${updatedUser.username}#${updatedUser.tag || '0000'}\n**สินค้า:** ${safeProductName}\n**ราคา:** ฿${finalPrice.toFixed(2)}`;
+    if (appliedCoupon) {
+      discordMsg += `\n**🎟️ ใช้โค้ดส่วนลด:** \`${appliedCoupon.code}\` (ลด -${appliedCoupon.discountPercent}% / ประหยัด ฿${appliedCoupon.discountAmount} จากปกติ ฿${appliedCoupon.originalPrice})`;
+    }
     if (assignedKey) discordMsg += `\n**ข้อมูลจัดส่ง:** \`${assignedKey}\``;
     sendDiscordAlert("🛒 ออเดอร์ใหม่เข้าแล้ว!", discordMsg, 16766720);
+
+    if (appliedCoupon && appliedCoupon.coupon) {
+      sendDiscordAlert(
+        "🎟️ มีการใช้โค้ดส่วนลดสั่งซื้อสินค้า!",
+        `**ผู้ใช้:** ${updatedUser.username}#${updatedUser.tag || '0000'}\n**โค้ด:** \`${appliedCoupon.code}\`\n**สินค้า:** ${safeProductName}\n**ราคาเดิม:** ฿${appliedCoupon.originalPrice} → **จ่ายจริง:** ฿${finalPrice.toFixed(2)} (ลด -${appliedCoupon.discountPercent}% / -฿${appliedCoupon.discountAmount})\n**สิทธิ์คงเหลือ:** ${Math.max(0, appliedCoupon.coupon.maxUses - (appliedCoupon.coupon.usedCount + 1))}/${appliedCoupon.coupon.maxUses}`,
+        16753920
+      );
+    }
 
     res.json({ message: 'สั่งซื้อสำเร็จ', orderId: order._id, orderCode: order.orderCode, licenseKey: assignedKey, newBalance: updatedUser.balance });
   } catch (err) {

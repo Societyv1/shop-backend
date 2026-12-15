@@ -128,6 +128,20 @@ const promoCodeSchema = new mongoose.Schema({
   isActive: { type: Boolean, default: true }
 });
 
+// 🎟️ โค้ดส่วนลดสินค้า (ใช้ได้กับสินค้าของร้านเท่านั้น ห้ามใช้กับ Steam Offline / Steam ไอดีเช่า)
+const discountCouponSchema = new mongoose.Schema({
+  code: { type: String, unique: true, required: true, uppercase: true, trim: true },
+  discountType: { type: String, enum: ['percent', 'fixed'], default: 'percent' },
+  discountValue: { type: Number, required: true },
+  minPurchase: { type: Number, default: 0 },
+  maxUses: { type: Number, default: 100 },
+  usedCount: { type: Number, default: 0 },
+  usedBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  expiresAt: { type: Date, required: true },
+  isActive: { type: Boolean, default: true },
+  createdAt: { type: Date, default: Date.now }
+});
+
 const announcementSchema = new mongoose.Schema({
   message: { type: String, required: true },
   type: { type: String, default: 'info' },
@@ -161,6 +175,7 @@ const User = mongoose.model('User', userSchema);
 const Product = mongoose.model('Product', productSchema);
 const Refill = mongoose.model('Refill', refillSchema);
 const PromoCode = mongoose.model('PromoCode', promoCodeSchema);
+const DiscountCoupon = mongoose.model('DiscountCoupon', discountCouponSchema);
 const Announcement = mongoose.model('Announcement', announcementSchema);
 const Order = mongoose.model('Order', orderSchema);
 const Key = mongoose.model('Key', keySchema);
@@ -1106,6 +1121,242 @@ app.get('/api/products/:id/rental-rates', async (req, res) => {
   }
 });
 
+// 🟢🔴 ดึงสถานะว่าง/ไม่ว่างของสินค้าไอดีเช่าทุกชิ้นบนหน้าร้าน (Cache 45 วินาที)
+let rentalStatusCache = { fetchedAt: 0, statuses: {} };
+
+app.get('/api/rental-statuses', async (req, res) => {
+  try {
+    const nowMs = Date.now();
+    if (nowMs - rentalStatusCache.fetchedAt < 45000 && Object.keys(rentalStatusCache.statuses).length > 0) {
+      return res.json({ success: true, statuses: rentalStatusCache.statuses });
+    }
+
+    const rentalProducts = await Product.find({ badge: 'ไอดีเช่า', apiProductId: { $ne: null } }).lean();
+    const statuses = {};
+    const now = new Date();
+
+    await Promise.allSettled(
+      rentalProducts.map(async (p) => {
+        try {
+          const r = await fetch(`https://store.499k-network.com/api/v1/products/${p.apiProductId}/availability`, {
+            headers: { 'Authorization': `Bearer ${process.env.API_499K_KEY}` }
+          });
+          const d = await r.json();
+          if (!d.success || !d.data || !Array.isArray(d.data.accounts)) return;
+          const totalAccounts = d.data.accounts.length;
+          let availableNowCount = 0;
+          for (const acc of d.data.accounts) {
+            const busy = normalizeBusySlots(acc, now);
+            const activeSlot = busy.find(sl => new Date(sl.start) <= now && new Date(sl.end) > now);
+            const flagUnavailable = acc.available === false || acc.available === 'false' || acc.status === 'rented';
+            const isRentedNow = Boolean(activeSlot || flagUnavailable || (acc.available_at && new Date(acc.available_at) > now));
+            if (!isRentedNow) availableNowCount++;
+          }
+          statuses[String(p._id)] = {
+            totalAccounts,
+            availableNowCount,
+            rentedNowCount: totalAccounts - availableNowCount,
+            isRentedNow: availableNowCount === 0
+          };
+        } catch (e) {}
+      })
+    );
+
+    rentalStatusCache = { fetchedAt: nowMs, statuses };
+    res.json({ success: true, statuses });
+  } catch (err) {
+    res.json({ success: true, statuses: rentalStatusCache.statuses || {} });
+  }
+});
+
+// ⭐ ดึงรีวิวลูกค้าจริงจากเว็บ Ticket (Firestore collection: reviews) พร้อม Cache 60 วินาที
+let reviewsCache = { fetchedAt: 0, reviews: [], averageRating: 5, totalCount: 0 };
+
+app.get('/api/reviews', async (req, res) => {
+  try {
+    const nowMs = Date.now();
+    if (nowMs - reviewsCache.fetchedAt < 60000 && reviewsCache.reviews.length > 0) {
+      return res.json({ success: true, ...reviewsCache });
+    }
+
+    const url = 'https://firestore.googleapis.com/v1/projects/ticket-6e0da/databases/(default)/documents/reviews?pageSize=50';
+    const r = await fetch(url);
+    if (!r.ok) {
+      return res.json({ success: true, reviews: reviewsCache.reviews, averageRating: reviewsCache.averageRating, totalCount: reviewsCache.totalCount });
+    }
+    const json = await r.json();
+    const docs = Array.isArray(json.documents) ? json.documents : [];
+
+    const parsed = docs.map((doc) => {
+      const f = doc.fields || {};
+      const rating = Number(f.rating?.integerValue || f.rating?.doubleValue || 5);
+      const comment = f.comment?.stringValue || 'บริการรวดเร็ว ได้รับสินค้าทันที ประทับใจมากครับ';
+      const customerName = f.customerName?.stringValue || 'ลูกค้า';
+      const customerAvatar = f.customerAvatar?.stringValue || null;
+      const productName = f.productName?.stringValue || 'สินค้าดิจิทัล';
+      const createdAt = f.createdAt?.timestampValue || f.createdAt?.stringValue || doc.createTime || new Date().toISOString();
+      return {
+        id: doc.name ? doc.name.split('/').pop() : Math.random().toString(36).slice(2),
+        rating: Math.max(1, Math.min(5, rating)),
+        comment,
+        customerName,
+        customerAvatar,
+        productName,
+        createdAt
+      };
+    }).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+    const totalCount = parsed.length;
+    const averageRating = totalCount > 0
+      ? Number((parsed.reduce((sum, item) => sum + item.rating, 0) / totalCount).toFixed(1))
+      : 5.0;
+
+    reviewsCache = {
+      fetchedAt: nowMs,
+      reviews: parsed.slice(0, 12),
+      averageRating,
+      totalCount
+    };
+
+    res.json({ success: true, ...reviewsCache });
+  } catch (err) {
+    res.json({ success: true, reviews: reviewsCache.reviews, averageRating: reviewsCache.averageRating, totalCount: reviewsCache.totalCount });
+  }
+});
+
+// 🎟️ ตรวจสอบสิทธิ์การใช้โค้ดส่วนลด (ห้ามใช้กับ Steam Offline / Steam ไอดีเช่า)
+function isDiscountExcludedProduct(product) {
+  if (!product) return true;
+  if (product.is499k) return true;
+  const badge = String(product.badge || '').toUpperCase();
+  const cat = String(product.category || '').toUpperCase();
+  if (badge === 'ไอดีเช่า' || badge.includes('STEAM') || cat.includes('STEAM')) return true;
+  return false;
+}
+
+async function evaluateDiscountCoupon(rawCode, product, userId) {
+  const cleanCode = String(rawCode || '').trim().toUpperCase();
+  if (!cleanCode) return { valid: false, message: 'กรุณากรอกโค้ดส่วนลด' };
+  if (isDiscountExcludedProduct(product)) {
+    return { valid: false, message: 'โค้ดส่วนลดไม่สามารถใช้กับสินค้า Steam Offline หรือ ไอดีเช่า ได้' };
+  }
+
+  const coupon = await DiscountCoupon.findOne({ code: cleanCode, isActive: true });
+  if (!coupon) return { valid: false, message: 'ไม่พบโค้ดส่วนลดนี้ หรือโค้ดถูกปิดใช้งานแล้ว' };
+
+  const now = new Date();
+  if (coupon.expiresAt && new Date(coupon.expiresAt) <= now) {
+    return { valid: false, message: 'โค้ดส่วนลดนี้หมดอายุแล้ว' };
+  }
+  if (coupon.usedCount >= coupon.maxUses) {
+    return { valid: false, message: 'โค้ดส่วนลดนี้ถูกใช้ครบจำนวนสิทธิ์แล้ว' };
+  }
+  if (userId && Array.isArray(coupon.usedBy) && coupon.usedBy.some(id => String(id) === String(userId))) {
+    return { valid: false, message: 'คุณเคยใช้โค้ดส่วนลดนี้ไปแล้ว' };
+  }
+
+  const originalPrice = Number(product.price) || 0;
+  if (coupon.minPurchase && originalPrice < coupon.minPurchase) {
+    return { valid: false, message: `โค้ดนี้ใช้ได้เมื่อซื้อขั้นต่ำ ฿${coupon.minPurchase}` };
+  }
+
+  let discountAmount = 0;
+  if (coupon.discountType === 'percent') {
+    discountAmount = Math.round((originalPrice * Number(coupon.discountValue)) / 100);
+  } else {
+    discountAmount = Math.round(Number(coupon.discountValue));
+  }
+  discountAmount = Math.max(0, Math.min(discountAmount, originalPrice));
+  const finalPrice = Math.max(0, originalPrice - discountAmount);
+  const discountPercent = originalPrice > 0 ? Math.round((discountAmount / originalPrice) * 100) : 0;
+
+  return {
+    valid: true,
+    coupon,
+    code: coupon.code,
+    discountType: coupon.discountType,
+    discountValue: coupon.discountValue,
+    discountPercent,
+    originalPrice,
+    discountAmount,
+    finalPrice,
+    expiresAt: coupon.expiresAt
+  };
+}
+
+app.post('/api/coupons/validate', verifyToken, async (req, res) => {
+  try {
+    const { code, productId } = req.body || {};
+    const product = await Product.findById(productId);
+    if (!product) return res.status(404).json({ valid: false, message: 'ไม่พบสินค้า' });
+
+    const result = await evaluateDiscountCoupon(code, product, req.userId);
+    if (!result.valid) return res.status(400).json({ valid: false, message: result.message });
+
+    res.json({
+      valid: true,
+      code: result.code,
+      discountType: result.discountType,
+      discountValue: result.discountValue,
+      discountPercent: result.discountPercent,
+      originalPrice: result.originalPrice,
+      discountAmount: result.discountAmount,
+      finalPrice: result.finalPrice,
+      expiresAt: result.expiresAt
+    });
+  } catch (err) {
+    res.status(500).json({ valid: false, message: 'ตรวจสอบโค้ดส่วนลดไม่สำเร็จ' });
+  }
+});
+
+app.get('/api/admin/coupons', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const coupons = await DiscountCoupon.find().sort({ createdAt: -1 }).lean();
+    res.json(coupons);
+  } catch (err) {
+    res.status(500).json({ message: 'ดึงรายการโค้ดส่วนลดไม่สำเร็จ' });
+  }
+});
+
+app.post('/api/admin/coupons', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { code, discountType, discountValue, minPurchase, maxUses, expiresAt } = req.body || {};
+    const cleanCode = String(code || '').trim().toUpperCase();
+    const numVal = Number(discountValue);
+    if (!cleanCode) return res.status(400).json({ message: 'กรุณากรอกรหัสโค้ด' });
+    if (!Number.isFinite(numVal) || numVal <= 0) return res.status(400).json({ message: 'มูลค่าส่วนลดไม่ถูกต้อง' });
+    if (discountType === 'percent' && numVal > 90) return res.status(400).json({ message: 'ส่วนลดเปอร์เซ็นต์ต้องไม่เกิน 90%' });
+
+    const expDate = expiresAt ? new Date(expiresAt) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    if (isNaN(expDate.getTime()) || expDate <= new Date()) {
+      return res.status(400).json({ message: 'กรุณากำหนดวันหมดอายุในอนาคต' });
+    }
+
+    const created = new DiscountCoupon({
+      code: cleanCode,
+      discountType: discountType === 'fixed' ? 'fixed' : 'percent',
+      discountValue: numVal,
+      minPurchase: Math.max(0, Number(minPurchase) || 0),
+      maxUses: Math.max(1, parseInt(maxUses, 10) || 100),
+      expiresAt: expDate
+    });
+    await created.save();
+    res.json({ success: true, coupon: created, message: `สร้างโค้ดส่วนลด ${cleanCode} สำเร็จ!` });
+  } catch (err) {
+    if (err.code === 11000) return res.status(400).json({ message: 'มีโค้ดส่วนลดนี้อยู่แล้ว' });
+    res.status(500).json({ message: 'สร้างโค้ดส่วนลดไม่สำเร็จ' });
+  }
+});
+
+app.delete('/api/admin/coupons/:id', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    await DiscountCoupon.findByIdAndDelete(req.params.id);
+    res.json({ success: true, message: 'ลบโค้ดส่วนลดเรียบร้อยแล้ว' });
+  } catch (err) {
+    res.status(500).json({ message: 'ลบโค้ดส่วนลดไม่สำเร็จ' });
+  }
+});
+
 // 🔥 ดึงรายการซื้อสำเร็จจาก Web Ticket (Firestore) พร้อม Cache 60 วินาที เพื่อรวมยอดขายและแถบซื้อล่าสุด
 let ticketSalesCache = { fetchedAt: 0, items: [], count: 0 };
 
@@ -1271,7 +1522,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     const user = await User.findById(req.userId);
     if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
 
-    const { productId, productName, durationDays, startAt, accountId } = req.body;
+    const { productId, productName, durationDays, startAt, accountId, couponCode } = req.body;
 
     let product = null;
     if (productId) product = await Product.findById(productId);
@@ -1340,6 +1591,16 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       else if (rawPrice >= 80) profit = 30;
       else if (rawPrice >= 40) profit = 20;
       finalPrice = Math.ceil((rawPrice + profit) / 10) * 10;
+    }
+
+    let appliedCoupon = null;
+    if (couponCode && !product.is499k && !parsedDurationDays) {
+      const couponEval = await evaluateDiscountCoupon(couponCode, product, req.userId);
+      if (!couponEval.valid) {
+        return res.status(400).json({ message: couponEval.message });
+      }
+      finalPrice = couponEval.finalPrice;
+      appliedCoupon = couponEval;
     }
 
     if (!Number.isFinite(finalPrice) || finalPrice < 0) {
@@ -1437,6 +1698,13 @@ app.post('/api/orders', verifyToken, async (req, res) => {
 
     product.soldCount += 1;
     await product.save();
+
+    if (appliedCoupon && appliedCoupon.coupon) {
+      await DiscountCoupon.findByIdAndUpdate(appliedCoupon.coupon._id, {
+        $inc: { usedCount: 1 },
+        $addToSet: { usedBy: req.userId }
+      });
+    }
 
     if (!updatedUser.isAdmin) {
       const buyerName = updatedUser.username.length > 4 ? updatedUser.username.substring(0, 2) + '****' + updatedUser.username.slice(-2) : updatedUser.username.substring(0, 1) + '***';
@@ -1667,9 +1935,18 @@ app.post('/api/admin/add-keys', verifyToken, verifyAdmin, async (req, res) => {
 });
 
 // ==========================================
-// 🎮 ระบบเชื่อมต่อและซิงค์ API 499K Network (อัปเดตดึงข้อมูลเข้า DB)
+// 🎮 ระบบเชื่อมต่อและซิงค์ API 499K Network (รองรับ Auto-Sync ทุก 30 นาที)
 // ==========================================
-app.post('/api/admin/sync-499k', verifyToken, verifyAdmin, async (req, res) => {
+let isSyncing499k = false;
+
+async function runSync499k() {
+  if (!process.env.API_499K_KEY) {
+    return { success: false, message: 'ยังไม่ได้ตั้งค่า API_499K_KEY' };
+  }
+  if (isSyncing499k) {
+    return { success: false, message: 'กำลังซิงค์ข้อมูล 499K อยู่ กรุณารอสักครู่' };
+  }
+  isSyncing499k = true;
   try {
     const response = await fetch('https://store.499k-network.com/api/v1/products?expand=steam', { 
       method: 'GET',
@@ -1680,56 +1957,39 @@ app.post('/api/admin/sync-499k', verifyToken, verifyAdmin, async (req, res) => {
     });
 
     const data = await response.json();
-    
-  
-    
     if (!response.ok || !data.success) {
-      return res.status(400).json({ success: false, message: '499K ฟ้องว่ามี Error', details: data });
+      return { success: false, status: 400, message: '499K ฟ้องว่ามี Error', details: data };
     }
-
-    // เซฟตี้ดักแครช: เผื่อ 499K ส่งข้อมูลมาแปลกๆ หรือไม่มี products
     if (!data.data || !Array.isArray(data.data.products)) {
-      return res.status(400).json({ success: false, message: 'ข้อมูลจาก 499K ผิดรูปแบบ ไม่พบรายการสินค้า' });
+      return { success: false, status: 400, message: 'ข้อมูลจาก 499K ผิดรูปแบบ ไม่พบรายการสินค้า' };
     }
 
     let addedCount = 0;
     let updatedCount = 0;
 
-    // ลูปดึงของจาก 499K ทีละชิ้นมาลงร้านเรา
     for (const p of data.data.products) {
-      // เซฟตี้: ดึงราคาทุนมา ถ้าAPIไม่ส่งมาให้ตีทุนเริ่มต้นที่ 15 บาท
-// 1. ดึงราคาทุนมาจาก 499K
       const rawPrice = parseFloat(p.price) || 15;
-      
-      // 2. เอาทุนมา "บวกกำไร" ก่อน!
-      let myPrice = rawPrice + 15; 
-
-      // 3. ดักราคาเกมพิเศษ
-      if (p.name.toLowerCase().includes('subnautica')) {
-        myPrice = 40; 
+      let myPrice = rawPrice + 15;
+      if (p.name && p.name.toLowerCase().includes('subnautica')) {
+        myPrice = 40;
       }
-
-      // 4. เอา "ราคาที่บวกกำไรแล้ว (myPrice)" มาปัดเศษขึ้น
       myPrice = Math.ceil(myPrice / 10) * 10;
 
-      // 🔥 5. ดักจับป้ายกำกับ (Badge) ให้ชัวร์ว่าเป็นของเช่าจริงๆ จาก API
       let customBadge = 'STEAM OFFLINE';
       if (p.type === 'rental') {
-          customBadge = 'ไอดีเช่า';
+        customBadge = 'ไอดีเช่า';
       }
 
-      // หาว่าเคยมีสินค้านี้ในร้านเราหรือยัง
       const existingProduct = await Product.findOne({ apiProductId: String(p.product_id) });
 
       if (existingProduct) {
-        // อัปเดตราคาเฉพาะกรณีที่แอดมินไม่ได้กำหนดราคาเองไว้
         if (!existingProduct.isCustomPrice) {
           existingProduct.price = myPrice;
         }
         existingProduct.image = p.image || '/images/5.jpg';
         existingProduct.apiStock = parseInt(p.stock) || 0;
         existingProduct.denuvo = p.denuvo || false;
-        existingProduct.badge = customBadge; // 🔥 อัปเดตป้ายให้ตรงประเภท
+        existingProduct.badge = customBadge;
         await existingProduct.save();
         updatedCount++;
       } else {
@@ -1743,7 +2003,7 @@ app.post('/api/admin/sync-499k', verifyToken, verifyAdmin, async (req, res) => {
           description: desc,
           category: cat,
           price: myPrice,
-          badge: customBadge, // 🔥 ใส่ป้ายที่แยกประเภทแล้ว
+          badge: customBadge,
           image: p.image || '/images/5.jpg',
           is499k: true,
           apiProductId: String(p.product_id),
@@ -1755,14 +2015,47 @@ app.post('/api/admin/sync-499k', verifyToken, verifyAdmin, async (req, res) => {
       }
     }
 
-    res.json({ success: true, message: `ดึงของสำเร็จ! เพิ่มใหม่ ${addedCount} รายการ, อัปเดต ${updatedCount} รายการ` });
+    rentalStatusCache.fetchedAt = 0;
+    return {
+      success: true,
+      addedCount,
+      updatedCount,
+      message: `ดึงของสำเร็จ! เพิ่มใหม่ ${addedCount} รายการ, อัปเดต ${updatedCount} รายการ`
+    };
+  } finally {
+    isSyncing499k = false;
+  }
+}
 
+app.post('/api/admin/sync-499k', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const result = await runSync499k();
+    if (!result.success) {
+      return res.status(result.status || 400).json(result);
+    }
+    res.json({ success: true, message: result.message });
   } catch (err) {
     console.error("499K Sync Error:", err);
-    // ส่ง err.message กลับไปโชว์ที่ Alert ให้แอดมินรู้ชัดๆ ว่าพังบรรทัดไหน
     res.status(500).json({ success: false, message: `ระบบพัง: ${err.message}` });
   }
 });
+
+// ⏱️ ตั้งเวลา Auto-Sync สต็อก 499K อัตโนมัติทุก 30 นาที (ไม่ทับราคาที่แอดมินกำหนดเอง)
+setTimeout(() => {
+  if (process.env.API_499K_KEY) {
+    runSync499k()
+      .then((r) => console.log('🔄 Auto-Sync 499K (Startup):', r.message))
+      .catch((e) => console.error('Auto-Sync 499K Error:', e.message));
+  }
+}, 15000);
+
+setInterval(() => {
+  if (process.env.API_499K_KEY) {
+    runSync499k()
+      .then((r) => console.log('🔄 Auto-Sync 499K (30m):', r.message))
+      .catch((e) => console.error('Auto-Sync 499K Error:', e.message));
+  }
+}, 30 * 60 * 1000);
 
 async function initializeData() {
   const count = await Product.countDocuments();

@@ -12,6 +12,7 @@ const qrcode = require('qrcode');
 const dotenv = require('dotenv');
 const nodemailer = require('nodemailer');
 
+const crypto = require('crypto');
 const http = require('http');
 const { Server } = require('socket.io');
 
@@ -82,6 +83,8 @@ const userSchema = new mongoose.Schema({
   tag: { type: String, default: null },
   email: { type: String, unique: true, required: true },
   password: { type: String, required: true },
+  discordId: { type: String, default: null, index: true },
+  avatar: { type: String, default: null },
   balance: { type: Number, default: 0 },
   isAdmin: { type: Boolean, default: false }, 
   resetCode: { type: String, default: null },
@@ -375,6 +378,108 @@ app.post('/api/auth/login', async (req, res) => {
     const token = jwt.sign({ id: user._id }, JWT_SECRET);
     res.json({ token, user });
   } catch (err) { res.status(500).json({ message: 'เกิดข้อผิดพลาดในการเข้าสู่ระบบ' }); }
+});
+
+// 🔐 เข้าสู่ระบบ / สมัครสมาชิกผ่าน Discord OAuth2 (ตรวจสอบ accessToken ฝั่ง Server ผ่าน Vercel Relay)
+app.post('/api/auth/discord', async (req, res) => {
+  try {
+    const accessToken = (req.body && typeof req.body.accessToken === 'string') ? req.body.accessToken.trim() : '';
+    if (!accessToken || accessToken.length < 10) {
+      return res.status(400).json({ message: 'ไม่พบ Discord Access Token' });
+    }
+
+    let discordUser = null;
+    try {
+      const relayRes = await fetch('https://www.societyxshop.in.th/api/discord-me', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken })
+      });
+      if (relayRes.ok) {
+        discordUser = await relayRes.json();
+      }
+    } catch (relayErr) {
+      console.log('Discord relay fallback:', relayErr.message);
+    }
+
+    if (!discordUser || !discordUser.id) {
+      const directRes = await fetch('https://discord.com/api/users/@me', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (directRes.ok) {
+        discordUser = await directRes.json();
+      }
+    }
+
+    if (!discordUser || !discordUser.id) {
+      return res.status(401).json({ message: 'ยืนยันตัวตน Discord ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง' });
+    }
+
+    const avatarUrl = discordUser.avatar
+      ? `https://cdn.discordapp.com/avatars/${discordUser.id}/${discordUser.avatar}.png`
+      : null;
+
+    let user = await User.findOne({ discordId: String(discordUser.id) });
+
+    if (!user && discordUser.email) {
+      const existingByEmail = await User.findOne({ email: String(discordUser.email).trim() });
+      if (existingByEmail) {
+        existingByEmail.discordId = String(discordUser.id);
+        if (avatarUrl) existingByEmail.avatar = avatarUrl;
+        await existingByEmail.save();
+        user = existingByEmail;
+      }
+    }
+
+    if (!user) {
+      const baseName = String(discordUser.username || discordUser.global_name || `user_${discordUser.id.slice(-5)}`)
+        .replace(/[^a-zA-Z0-9._-]/g, '')
+        .slice(0, 20) || `discord_${discordUser.id.slice(-5)}`;
+
+      let finalUsername = baseName;
+      let attempts = 0;
+      while (await User.findOne({ username: finalUsername }) && attempts < 10) {
+        finalUsername = `${baseName}_${Math.floor(100 + Math.random() * 900)}`;
+        attempts++;
+      }
+
+      const finalEmail = discordUser.email
+        ? String(discordUser.email).trim()
+        : `discord_${discordUser.id}@discord.societyxshop.in.th`;
+
+      const randomPass = crypto.randomBytes(24).toString('hex');
+      const hashedPassword = await bcrypt.hash(randomPass, 10);
+      const randomTag = Math.floor(1000 + Math.random() * 9000).toString();
+
+      user = new User({
+        username: finalUsername,
+        tag: randomTag,
+        email: finalEmail,
+        password: hashedPassword,
+        discordId: String(discordUser.id),
+        avatar: avatarUrl
+      });
+      await user.save();
+
+      sendDiscordAlert(
+        "🎉 สมาชิกใหม่เข้าสู่ระบบด้วย Discord!",
+        `**ชื่อผู้ใช้:** ${user.username}#${user.tag}\n**Discord ID:** ${discordUser.id}\n**อีเมล:** ${user.email}`,
+        5793266
+      );
+    } else if (avatarUrl && user.avatar !== avatarUrl) {
+      user.avatar = avatarUrl;
+      await user.save();
+    }
+
+    const token = jwt.sign({ id: user._id }, JWT_SECRET);
+    const safeUser = user.toObject();
+    delete safeUser.password;
+
+    res.json({ token, user: safeUser });
+  } catch (err) {
+    console.error('❌ Discord auth error:', err.message);
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการเข้าสู่ระบบด้วย Discord' });
+  }
 });
 
 app.post('/api/auth/forgot-password', async (req, res) => {

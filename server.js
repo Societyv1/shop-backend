@@ -735,19 +735,123 @@ app.get('/api/products/:id/rental-rates', verifyToken, async (req, res) => {
   }
 });
 
-// 🔥 ดึงรายการสั่งซื้อล่าสุดแบบ Real-time สำหรับหน้าแรก (ไม่รวมออเดอร์จากไอดีแอดมิน)
+// 🔥 ดึงรายการซื้อสำเร็จจาก Web Ticket (Firestore) พร้อม Cache 60 วินาที เพื่อรวมยอดขายและแถบซื้อล่าสุด
+let ticketSalesCache = { fetchedAt: 0, items: [], count: 0 };
+
+function guessProductImage(name) {
+  const n = String(name || '').toUpperCase();
+  if (n.includes('APEX')) return '/images/apex.jpg';
+  if (n.includes('OW2') || n.includes('OVERWATCH')) return '/images/ow2.jpg';
+  if (n.includes('CS2') || n.includes('CSGO') || n.includes('COUNTER')) return '/images/cs2.jpg';
+  if (n.includes('SPECIAL')) return '/images/3.jpg';
+  if (n.includes('FAST LOOT') || n.includes('เก็บของไว')) return '/images/1.gif';
+  if (n.includes('ALLMOUSE') || n.includes('ALL MOUSE') || n.includes('RECOIL') || n.includes('คุมดีด')) return '/images/2.gif';
+  if (n.includes('EXTERNAL')) return '/images/4.jpg';
+  if (n.includes('RESHADE')) return '/images/6.jpg';
+  if (n.includes('SYSTEM') || n.includes('TUNING')) return '/images/7.jpg';
+  if (n.includes('FREEFIRE')) return '/images/10.jpg';
+  return '/images/5.jpg';
+}
+
+function maskBuyerName(raw) {
+  const s = String(raw || 'Member').trim();
+  if (s.length > 4) return s.substring(0, 2) + '****' + s.slice(-2);
+  return s.substring(0, 1) + '***';
+}
+
+async function fetchTicketSales() {
+  if (Date.now() - ticketSalesCache.fetchedAt < 60 * 1000 && ticketSalesCache.fetchedAt > 0) {
+    return ticketSalesCache;
+  }
+  try {
+    const res = await fetch('https://firestore.googleapis.com/v1/projects/ticket-6e0da/databases/(default)/documents:runQuery', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'tickets' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'paymentVerified' },
+              op: 'EQUAL',
+              value: { booleanValue: true }
+            }
+          },
+          limit: 200
+        }
+      })
+    });
+    if (!res.ok) return ticketSalesCache;
+    const rows = await res.json();
+    const items = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const fields = row?.document?.fields;
+      if (!fields) continue;
+      // ข้ามรายการที่เคลมมาจาก Webshop แล้วเพื่อไม่ให้นับซ้ำ
+      if (fields.webshopOrderCode?.stringValue) continue;
+
+      const spFields = fields.selectedProduct?.mapValue?.fields;
+      const prodName = spFields?.name?.stringValue || spFields?.categoryName?.stringValue || '';
+      const catName = spFields?.categoryName?.stringValue || '';
+      if (!prodName) continue;
+
+      const rawBuyer = fields.createdByName?.stringValue || 'Member';
+      if (rawBuyer.toUpperCase() === 'ADMIN') continue;
+
+      const fullProdName = (catName && !prodName.toUpperCase().includes(catName.split(' ')[0].toUpperCase()))
+        ? `${catName.split(' ')[0]} ${prodName}`
+        : prodName;
+
+      const ts = fields.updatedAt?.timestampValue || fields.createdAt?.timestampValue || row.document.updateTime || new Date().toISOString();
+      items.push({
+        _id: 'ticket_' + (row.document.name || '').split('/').pop(),
+        productName: fullProdName,
+        buyerName: maskBuyerName(rawBuyer),
+        image: guessProductImage(fullProdName),
+        createdAt: ts,
+        tag: 'ซื้อผ่าน Ticket'
+      });
+    }
+    items.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    ticketSalesCache = { fetchedAt: Date.now(), items, count: items.length };
+  } catch (err) {
+    console.warn('Ticket sales fetch warning:', err.message);
+  }
+  return ticketSalesCache;
+}
+
+// 🔥 สถิติยอดขายรวม (Webshop + Web Ticket) สำหรับการ์ดหน้าแรก
+app.get('/api/public-stats', async (req, res) => {
+  try {
+    const adminUsers = await User.find({ isAdmin: true }).select('_id').lean();
+    const adminIds = adminUsers.map(u => u._id);
+    const [webshopSold, ticketData] = await Promise.all([
+      Order.countDocuments({ status: 'completed', userId: { $nin: adminIds } }),
+      fetchTicketSales()
+    ]);
+    res.json({
+      webshopSold,
+      ticketSold: ticketData.count || 0,
+      totalSold: webshopSold + (ticketData.count || 0)
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Error loading public stats' });
+  }
+});
+
+// 🔥 ดึงรายการสั่งซื้อล่าสุดแบบ Real-time สำหรับหน้าแรก (รวม Webshop + Web Ticket และไม่รวมไอดีแอดมิน)
 app.get('/api/recent-orders', async (req, res) => {
   try {
     const adminUsers = await User.find({ isAdmin: true }).select('_id').lean();
     const adminIds = adminUsers.map(u => u._id);
 
-    const recentOrders = await Order.find({
-      status: 'completed',
-      userId: { $nin: adminIds }
-    })
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .lean();
+    const [recentOrders, ticketData] = await Promise.all([
+      Order.find({ status: 'completed', userId: { $nin: adminIds } })
+        .sort({ createdAt: -1 })
+        .limit(12)
+        .lean(),
+      fetchTicketSales()
+    ]);
 
     const userIds = [...new Set(recentOrders.map(o => o.userId).filter(Boolean))];
     const users = await User.find({ _id: { $in: userIds } }).select('username').lean();
@@ -759,22 +863,20 @@ app.get('/api/recent-orders', async (req, res) => {
     const prodImgMap = {};
     prods.forEach(p => { prodImgMap[p.name] = p.image; });
 
-    const formatted = recentOrders.map(o => {
-      const rawName = userMap[String(o.userId)] || 'Member';
-      const maskedName = rawName.length > 4
-        ? rawName.substring(0, 2) + '****' + rawName.slice(-2)
-        : rawName.substring(0, 1) + '***';
-      return {
-        _id: o._id,
-        productName: o.productName,
-        buyerName: maskedName,
-        image: prodImgMap[o.productName] || '/images/5.jpg',
-        createdAt: o.createdAt,
-        tag: 'ซื้อแล้ว'
-      };
-    });
+    const webshopItems = recentOrders.map(o => ({
+      _id: o._id,
+      productName: o.productName,
+      buyerName: maskBuyerName(userMap[String(o.userId)] || 'Member'),
+      image: prodImgMap[o.productName] || guessProductImage(o.productName),
+      createdAt: o.createdAt,
+      tag: 'ซื้อแล้ว'
+    }));
 
-    res.json(formatted);
+    const merged = [...webshopItems, ...(ticketData.items || []).slice(0, 12)]
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+      .slice(0, 16);
+
+    res.json(merged);
   } catch (err) {
     res.status(500).json({ message: 'Error loading recent orders' });
   }
@@ -1268,6 +1370,121 @@ async function initializeData() {
     console.log('✅ เพิ่มสินค้าเริ่มต้นเรียบร้อยแล้ว!');
   } else {
     console.log(`✅ พบสินค้าในระบบ ${count} รายการ (ไม่ต้องรีเซ็ตยอดขาย)`);
+  }
+
+  // 🔥 เพิ่มสินค้ากลุ่มเชื่อมเว็บ Ticket อัตโนมัติ (APEX / OW2 / CS2) ถ้ายังไม่มีในระบบ
+  const ticketProducts = [
+    {
+      name: 'APEX Macro (ทุกเมาส์)',
+      category: 'APEX',
+      price: 100,
+      description: 'มาโครคุมดีดสำหรับ Apex Legends รองรับทุกปืน มีระบบสลับปืนและตั้งค่าให้ครบถ้วน ไม่ล็อกเครื่อง รับของอัตโนมัติผ่านเว็บ Ticket',
+      badge: 'NEW',
+      image: '/images/apex.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'OW2 แพ็กเกจ 1 วัน',
+      category: 'OW2',
+      price: 10,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 ใช้งานได้ 24 ชั่วโมง (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '1 วัน',
+      image: '/images/ow2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'OW2 แพ็กเกจ 3 วัน',
+      category: 'OW2',
+      price: 30,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 ใช้งานได้ 3 วันเต็ม (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '3 วัน',
+      image: '/images/ow2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'OW2 แพ็กเกจ 7 วัน',
+      category: 'OW2',
+      price: 50,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 ใช้งานได้ 7 วันเต็ม (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '7 วัน',
+      image: '/images/ow2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'OW2 แพ็กเกจ 30 วัน (1 เดือน)',
+      category: 'OW2',
+      price: 70,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 ใช้งานได้ 30 วัน (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '30 วัน',
+      image: '/images/ow2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'OW2 แพ็กเกจถาวร (Lifetime)',
+      category: 'OW2',
+      price: 100,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 อัปเดตฟรีตลอดชีพ (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: 'ถาวร',
+      image: '/images/ow2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'CS2 แพ็กเกจ 1 วัน',
+      category: 'CS2',
+      price: 10,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 ใช้งานได้ 24 ชั่วโมง (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '1 วัน',
+      image: '/images/cs2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'CS2 แพ็กเกจ 3 วัน',
+      category: 'CS2',
+      price: 30,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 ใช้งานได้ 3 วันเต็ม (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '3 วัน',
+      image: '/images/cs2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'CS2 แพ็กเกจ 7 วัน',
+      category: 'CS2',
+      price: 50,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 ใช้งานได้ 7 วันเต็ม (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '7 วัน',
+      image: '/images/cs2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'CS2 แพ็กเกจ 30 วัน (1 เดือน)',
+      category: 'CS2',
+      price: 70,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 ใช้งานได้ 30 วัน (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: '30 วัน',
+      image: '/images/cs2.jpg',
+      isCustomPrice: true
+    },
+    {
+      name: 'CS2 แพ็กเกจถาวร (Lifetime)',
+      category: 'CS2',
+      price: 100,
+      description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 อัปเดตฟรีตลอดชีพ (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
+      badge: 'ถาวร',
+      image: '/images/cs2.jpg',
+      isCustomPrice: true
+    }
+  ];
+
+  let addedTicketProds = 0;
+  for (const tp of ticketProducts) {
+    const exists = await Product.findOne({ name: tp.name });
+    if (!exists) {
+      await new Product(tp).save();
+      addedTicketProds++;
+    }
+  }
+  if (addedTicketProds > 0) {
+    console.log(`✅ เพิ่มสินค้าเชื่อมเว็บ Ticket (APEX/OW2/CS2) ใหม่จำนวน ${addedTicketProds} รายการเรียบร้อย!`);
   }
 }
 

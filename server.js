@@ -772,12 +772,12 @@ async function fetchTicketSales() {
           from: [{ collectionId: 'tickets' }],
           where: {
             fieldFilter: {
-              field: { fieldPath: 'paymentVerified' },
+              field: { fieldPath: 'type' },
               op: 'EQUAL',
-              value: { booleanValue: true }
+              value: { stringValue: 'purchase' }
             }
           },
-          limit: 200
+          limit: 300
         }
       })
     });
@@ -789,6 +789,14 @@ async function fetchTicketSales() {
       if (!fields) continue;
       // ข้ามรายการที่เคลมมาจาก Webshop แล้วเพื่อไม่ให้นับซ้ำ
       if (fields.webshopOrderCode?.stringValue) continue;
+
+      // นับเฉพาะออเดอร์ที่สำเร็จ/ส่งของแล้วจริง (รองรับทั้ง ticket รุ่นเก่าและรุ่นใหม่)
+      const status = fields.status?.stringValue || '';
+      const isPaidOrDone =
+        status === 'completed' ||
+        fields.autoDelivered?.booleanValue === true ||
+        fields.paymentVerified?.booleanValue === true;
+      if (!isPaidOrDone) continue;
 
       const spFields = fields.selectedProduct?.mapValue?.fields;
       const prodName = spFields?.name?.stringValue || spFields?.categoryName?.stringValue || '';
@@ -802,7 +810,7 @@ async function fetchTicketSales() {
         ? `${catName.split(' ')[0]} ${prodName}`
         : prodName;
 
-      const ts = fields.updatedAt?.timestampValue || fields.createdAt?.timestampValue || row.document.updateTime || new Date().toISOString();
+      const ts = fields.deliveredAt?.timestampValue || fields.updatedAt?.timestampValue || fields.createdAt?.timestampValue || row.document.updateTime || new Date().toISOString();
       items.push({
         _id: 'ticket_' + (row.document.name || '').split('/').pop(),
         productName: fullProdName,

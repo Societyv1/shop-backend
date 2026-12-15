@@ -996,54 +996,113 @@ app.get('/api/user/promo-history', verifyToken, async (req, res) => {
   }
 });
 
-app.get('/api/products/:id/rental-rates', verifyToken, async (req, res) => {
+function calcRentalRatesWithProfit(ratesObj) {
+  if (!ratesObj || typeof ratesObj !== 'object') return [];
+  const list = [];
+  for (const [days, rateData] of Object.entries(ratesObj)) {
+    const rawPrice = Number(rateData?.web_price ?? rateData?.price);
+    if (!Number.isFinite(rawPrice) || rawPrice <= 0) continue;
+    let profit = 15;
+    if (rawPrice >= 150) profit = 50;
+    else if (rawPrice >= 80) profit = 30;
+    else if (rawPrice >= 40) profit = 20;
+    const myPrice = Math.ceil((rawPrice + profit) / 10) * 10;
+    list.push({ days: parseInt(days, 10), price: myPrice });
+  }
+  list.sort((a, b) => a.days - b.days);
+  return list;
+}
+
+function normalizeBusySlots(acc, now) {
+  const rawBusy = Array.isArray(acc.busy)
+    ? acc.busy
+    : Array.isArray(acc.bookings)
+      ? acc.bookings
+      : Array.isArray(acc.rentals)
+        ? acc.rentals
+        : [];
+  const slots = [];
+  for (const b of rawBusy) {
+    const s = b.start || b.start_at || b.from;
+    const e = b.end || b.end_at || b.to;
+    if (!s || !e) continue;
+    const sDate = new Date(s);
+    const eDate = new Date(e);
+    if (!isNaN(sDate.getTime()) && !isNaN(eDate.getTime()) && eDate > sDate) {
+      slots.push({ start: sDate.toISOString(), end: eDate.toISOString() });
+    }
+  }
+  if (acc.available_at) {
+    const availDate = new Date(acc.available_at);
+    if (!isNaN(availDate.getTime()) && availDate > now) {
+      const covered = slots.some(sl => new Date(sl.start) <= now && new Date(sl.end) >= availDate);
+      if (!covered) {
+        slots.push({ start: now.toISOString(), end: availDate.toISOString() });
+      }
+    }
+  }
+  slots.sort((a, b) => new Date(a.start) - new Date(b.start));
+  return slots;
+}
+
+app.get('/api/products/:id/rental-rates', async (req, res) => {
   try {
     const product = await Product.findById(req.params.id);
     if (!product || !product.apiProductId) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
-    // ดึงข้อมูลความพร้อม (Availability) มาตรงๆ เพื่อเช็กเรทและเช็กคิวว่าง
     const response = await fetch(`https://store.499k-network.com/api/v1/products/${product.apiProductId}/availability`, {
       headers: { 'Authorization': `Bearer ${process.env.API_499K_KEY}` }
     });
     const data = await response.json();
-    
-    if (!data.success || !data.data || !data.data.accounts || data.data.accounts.length === 0) {
-       return res.status(400).json({ message: 'ไม่มีคิวเช่าว่างในขณะนี้' });
+
+    if (!data.success || !data.data || !Array.isArray(data.data.accounts) || data.data.accounts.length === 0) {
+      return res.status(400).json({ message: 'ไม่มีบัญชีเช่าในระบบขณะนี้' });
     }
 
-    // เช็กว่ามีไอดีไหนว่างบ้างจากข้อมูล availability ที่ 499K ส่งมาตรงๆ เลย (ไม่ยิงสั่งซื้อทิพย์แล้ว)
-    const availableAccount = data.data.accounts.find(acc => {
-        if (acc.available === false || acc.available === 'false' || acc.status === 'rented') return false;
-        if (acc.available_at && new Date(acc.available_at) > new Date()) return false;
-        return true;
+    const now = new Date();
+    const mappedAccounts = data.data.accounts.map((acc, idx) => {
+      const accountId = acc.account_id ?? acc.id ?? (idx + 1);
+      const busy = normalizeBusySlots(acc, now);
+      const activeSlot = busy.find(sl => new Date(sl.start) <= now && new Date(sl.end) > now);
+      const flagUnavailable = acc.available === false || acc.available === 'false' || acc.status === 'rented';
+      const isRentedNow = Boolean(activeSlot || flagUnavailable || (acc.available_at && new Date(acc.available_at) > now));
+      const currentRentalEndsAt = activeSlot
+        ? activeSlot.end
+        : (acc.available_at && new Date(acc.available_at) > now ? new Date(acc.available_at).toISOString() : null);
+
+      return {
+        accountId,
+        label: `บัญชี #${accountId}`,
+        isRentedNow,
+        currentRentalEndsAt,
+        busy,
+        rates: calcRentalRatesWithProfit(acc.rates)
+      };
     });
 
-    if (!availableAccount) {
-      return res.status(400).json({ message: 'คิวเช่าเต็มทั้งหมดในขณะนี้ โปรดรอคนอื่นหมดเวลาเช่า' });
+    // เรียงเอาบัญชีที่ว่างอยู่ตอนนี้ขึ้นก่อน
+    mappedAccounts.sort((a, b) => Number(a.isRentedNow) - Number(b.isRentedNow));
+
+    const availableNowCount = mappedAccounts.filter(a => !a.isRentedNow).length;
+    const defaultAccount = mappedAccounts.find(a => a.rates.length > 0) || mappedAccounts[0];
+    if (!defaultAccount || defaultAccount.rates.length === 0) {
+      return res.status(400).json({ message: 'ไม่พบข้อมูลราคาเช่า' });
     }
 
-    const rates = availableAccount.rates;
-    if (!rates) return res.status(400).json({ message: 'ไม่พบข้อมูลราคาเช่า' });
-
-    const myRates = [];
-    for (const [days, rateData] of Object.entries(rates)) {
-       const rawPrice = rateData.web_price || rateData.price; 
-       let profit = 15; 
-       if (rawPrice >= 150) profit = 50; 
-       else if (rawPrice >= 80) profit = 30; 
-       else if (rawPrice >= 40) profit = 20; 
-
-       let myPrice = rawPrice + profit;
-       myPrice = Math.ceil(myPrice / 10) * 10; 
-       
-       myRates.push({ days: parseInt(days), price: myPrice });
-    }
-    
-    myRates.sort((a, b) => a.days - b.days);
-    res.json({ success: true, rates: myRates });
-
+    res.json({
+      success: true,
+      bookableFrom: data.data.bookable_from || null,
+      bookableUntil: data.data.bookable_until || null,
+      summary: {
+        totalAccounts: mappedAccounts.length,
+        availableNowCount,
+        rentedNowCount: mappedAccounts.length - availableNowCount
+      },
+      accounts: mappedAccounts,
+      rates: defaultAccount.rates
+    });
   } catch (err) {
-    res.status(500).json({ message: 'ดึงราคาเช่าขัดข้อง' });
+    res.status(500).json({ message: 'ดึงข้อมูลตารางเช่าขัดข้อง' });
   }
 });
 
@@ -1212,7 +1271,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     const user = await User.findById(req.userId);
     if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
 
-    const { productId, productName, durationDays } = req.body;
+    const { productId, productName, durationDays, startAt, accountId } = req.body;
 
     let product = null;
     if (productId) product = await Product.findById(productId);
@@ -1223,27 +1282,58 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     // 🛡️ คำนวณราคาจริงที่ฝั่ง Backend เสมอ (ห้ามเชื่อค่า price จากหน้าบ้าน)
     let finalPrice = Number(product.price);
     const parsedDurationDays = durationDays ? parseInt(durationDays, 10) : null;
+    let chosenRentalStart = null;
+    let chosenAccountId = accountId !== undefined && accountId !== null && accountId !== '' ? accountId : null;
 
     if (product.is499k && parsedDurationDays) {
       if (!Number.isFinite(parsedDurationDays) || parsedDurationDays <= 0) {
         return res.status(400).json({ message: 'จำนวนวันเช่าไม่ถูกต้อง' });
       }
+      const now = new Date();
+      if (startAt) {
+        const parsedStart = new Date(startAt);
+        if (isNaN(parsedStart.getTime())) {
+          return res.status(400).json({ message: 'วันและเวลาเริ่มเช่าไม่ถูกต้อง' });
+        }
+        parsedStart.setMinutes(parsedStart.getMinutes() >= 30 ? 30 : 0, 0, 0);
+        chosenRentalStart = parsedStart;
+      } else {
+        const nowSlot = new Date(now);
+        nowSlot.setMinutes(nowSlot.getMinutes() >= 30 ? 30 : 0, 0, 0);
+        chosenRentalStart = nowSlot;
+      }
+      const chosenRentalEnd = new Date(chosenRentalStart.getTime() + parsedDurationDays * 24 * 60 * 60 * 1000);
+
       const rateRes = await fetch(`https://store.499k-network.com/api/v1/products/${product.apiProductId}/availability`, {
         headers: { 'Authorization': `Bearer ${process.env.API_499K_KEY}` }
       });
       const rateJson = await rateRes.json();
       if (!rateJson.success || !rateJson.data || !Array.isArray(rateJson.data.accounts) || rateJson.data.accounts.length === 0) {
-        return res.status(400).json({ message: 'ไม่มีคิวเช่าว่างในขณะนี้' });
+        return res.status(400).json({ message: 'ไม่มีบัญชีเช่าว่างในขณะนี้' });
       }
-      const availableAccount = rateJson.data.accounts.find(acc => {
-        if (acc.available === false || acc.available === 'false' || acc.status === 'rented') return false;
-        if (acc.available_at && new Date(acc.available_at) > new Date()) return false;
-        return true;
-      });
-      if (!availableAccount || !availableAccount.rates || !availableAccount.rates[String(parsedDurationDays)]) {
-        return res.status(400).json({ message: 'ไม่พบเรทราคาเช่าสำหรับจำนวนวันที่เลือก หรือคิวเต็มแล้ว' });
+
+      const isAccountFreeForRange = (acc) => {
+        const busy = normalizeBusySlots(acc, now);
+        return !busy.some(sl => new Date(sl.start) < chosenRentalEnd && new Date(sl.end) > chosenRentalStart);
+      };
+
+      let targetAccount = null;
+      if (chosenAccountId !== null) {
+        targetAccount = rateJson.data.accounts.find(acc => String(acc.account_id ?? acc.id) === String(chosenAccountId));
+        if (!targetAccount) {
+          return res.status(400).json({ message: 'ไม่พบบัญชีที่เลือก กรุณารีเฟรชหน้าเว็บ' });
+        }
+        if (!isAccountFreeForRange(targetAccount)) {
+          return res.status(400).json({ message: 'ช่วงเวลาที่เลือกมีคนเช่าแล้ว กรุณาเลือกเวลาอื่นหรือเปลี่ยนบัญชี' });
+        }
+      } else {
+        targetAccount = rateJson.data.accounts.find(acc => isAccountFreeForRange(acc));
       }
-      const rateData = availableAccount.rates[String(parsedDurationDays)];
+
+      if (!targetAccount || !targetAccount.rates || !targetAccount.rates[String(parsedDurationDays)]) {
+        return res.status(400).json({ message: 'ไม่พบเรทราคาเช่าสำหรับจำนวนวันที่เลือก หรือช่วงเวลานี้คิวเต็มแล้ว' });
+      }
+      const rateData = targetAccount.rates[String(parsedDurationDays)];
       const rawPrice = Number(rateData.web_price || rateData.price);
       let profit = 15;
       if (rawPrice >= 150) profit = 50;
@@ -1273,10 +1363,10 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       if (parsedDurationDays) {
         payload499k.type = 'rental';
         payload499k.duration_days = parsedDurationDays;
-        
-        const now = new Date();
-        now.setMinutes(now.getMinutes() >= 30 ? 30 : 0, 0, 0);
-        payload499k.start_at = now.toISOString();
+        payload499k.start_at = (chosenRentalStart || new Date()).toISOString();
+        if (chosenAccountId !== null) {
+          payload499k.account_id = Number.isFinite(Number(chosenAccountId)) ? Number(chosenAccountId) : chosenAccountId;
+        }
       }
 
       // 🔥 ยิงไปที่ 499K ก่อนเลยอันดับแรก!

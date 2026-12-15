@@ -1204,7 +1204,12 @@ app.get('/api/reviews', async (req, res) => {
         productName,
         createdAt
       };
-    }).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    })
+      .filter((item) => {
+        const lower = String(item.customerName || '').trim().toLowerCase();
+        return !/^bye+x$/.test(lower) && !lower.includes('byeeeex') && lower !== 'byex';
+      })
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
     const totalCount = parsed.length;
     const averageRating = totalCount > 0

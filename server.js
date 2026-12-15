@@ -925,8 +925,37 @@ app.post('/api/refill/redeem-code', verifyToken, async (req, res) => {
     const { code } = req.body;
     if (!code) return res.status(400).json({ message: 'กรุณากรอกโค้ดส่วนลด' });
 
-    const promo = await PromoCode.findOne({ code: code.trim().toUpperCase(), isActive: true });
-    if (!promo) return res.status(400).json({ message: '❌ โค้ดนี้ไม่ถูกต้อง หรือหมดอายุแล้ว' });
+    const cleanCode = code.trim().toUpperCase();
+    const promo = await PromoCode.findOne({ code: cleanCode, isActive: true });
+    if (!promo) {
+      // 🎟️ ถ้าไม่เจอในโค้ดโบนัสเติมเงิน ให้เช็กต่อในโค้ดส่วนลดสินค้า (% / ฿) ด้วยเลย!
+      const coupon = await DiscountCoupon.findOne({ code: cleanCode, isActive: true });
+      if (!coupon) {
+        return res.status(400).json({ message: '❌ โค้ดนี้ไม่ถูกต้อง หรือหมดอายุแล้ว' });
+      }
+      if (coupon.expiresAt && new Date() > new Date(coupon.expiresAt)) {
+        return res.status(400).json({ message: '❌ โค้ดส่วนลดนี้หมดเขตใช้งานแล้ว' });
+      }
+      if (Array.isArray(coupon.usedBy) && coupon.usedBy.some(id => String(id) === String(req.userId))) {
+        return res.status(400).json({ message: '❌ คุณได้ใช้โค้ดส่วนลดนี้ไปแล้ว ไม่สามารถใช้ซ้ำได้อีก' });
+      }
+      if (coupon.usedCount >= coupon.maxUses) {
+        return res.status(400).json({ message: '❌ โค้ดส่วนลดนี้ถูกใช้งานครบจำนวนสิทธิ์แล้ว' });
+      }
+      const label = coupon.discountType === 'percent' ? `ลด ${coupon.discountValue}%` : `ลด ฿${coupon.discountValue}`;
+      return res.json({
+        success: true,
+        type: 'discount_coupon',
+        coupon: {
+          code: coupon.code,
+          discountType: coupon.discountType,
+          discountValue: coupon.discountValue,
+          minPurchase: coupon.minPurchase || 0,
+          expiresAt: coupon.expiresAt
+        },
+        message: `✓ เก็บโค้ดส่วนลด ${coupon.code} (${label}) แล้ว! ตอนกดซื้อสินค้าร้านจะหักส่วนลดให้อัตโนมัติ`
+      });
+    }
 
     if (promo.expiresAt && new Date() > new Date(promo.expiresAt)) {
       return res.status(400).json({ message: '❌ โค้ดนี้หมดเขตใช้งานแล้ว' });

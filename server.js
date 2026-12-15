@@ -239,38 +239,115 @@ async function seedDatabaseKeys() {
 }
 seedDatabaseKeys();
 
-// ในไฟล์ server.js หาฟังก์ชัน verifySlip แล้วแทนที่ด้วยโค้ดนี้ครับ
+function normalizeAmountText(line) {
+  return String(line || '')
+    .replace(/[Oo]/g, '0')
+    .replace(/[Il|]/g, '1')
+    .replace(/,/g, '')
+    .trim();
+}
+
+function extractSlipAmountCandidates(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const candidates = [];
+  for (const rawLine of lines) {
+    const line = normalizeAmountText(rawLine);
+    const matches = line.match(/\b(\d{1,6}\.\d{2})\b/g);
+    if (matches) {
+      for (const m of matches) {
+        const num = parseFloat(m);
+        if (Number.isFinite(num) && num > 0 && num <= 500000) {
+          candidates.push(num);
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+// 🛡️ ตรวจสอบสลิปฝั่ง Backend: เช็ก QR + ชื่อบัญชีร้าน + ยอดเงินตรงกัน (Multi-region OCR)
 async function verifySlip(imageBuffer, expectedAmount) {
   try {
-    const { data, info } = await sharp(imageBuffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-    const qrCode = jsQR(new Uint8ClampedArray(data), info.width, info.height);
-    
-    if (!qrCode) return { success: false, message: '❌ ไม่พบ QR Code บนสลิป' };
-
-    const processedImageBuffer = await sharp(imageBuffer)
-      .resize({ width: 1000 }) 
-      .grayscale()
-      .toBuffer();
-
-    const result = await Tesseract.recognize(processedImageBuffer, 'tha+eng');
-    let text = result.data.text.replace(/\s+/g, '').toLowerCase();
-
-    // เช็กชื่อบัญชี (ปรับชื่อ/นามสกุลให้ตรงกับบัญชีเตอร์ได้เลย)
-    const isMySlip = text.includes("8515") || text.includes("อภิวรรธน์") || text.includes("ภู่ถาวร");
-    
-    if (!isMySlip) {
-       return { success: false, message: '❌ สลิปนี้ไม่ได้โอนเข้าบัญชีของร้านค้า' };
+    const targetAmount = parseFloat(expectedAmount);
+    if (!Number.isFinite(targetAmount) || targetAmount <= 0) {
+      return { success: false, message: '❌ ยอดเงินที่ระบุไม่ถูกต้อง' };
     }
 
-    // 🔥 ตัดปัญหาเรื่อง AI อ่านตัวเลขยอดเงินพลาด! 
-    // ถ้าสลิปมี QR Code ถูกต้อง และเป็นชื่อบัญชีเราจริง ให้ถือว่าผ่านและยึดยอดเงินตามที่ลูกค้าระบุเลย
-    // เพราะถ้าลูกค้าเหลี่ยมโอนมา 1 บาท แต่กรอก 30 บาท QR Code ของสลิปใบนั้นก็จะถูกบันทึกเข้าระบบ
-    // ถ้าแอดมินมาเช็กย้อนหลังแล้วพบว่าโกง ก็แบนไอดีได้เลยครับ
-    
-    const targetAmount = parseFloat(expectedAmount);
-    
-    return { success: true, payload: qrCode.data, amount: targetAmount };
+    const { data, info } = await sharp(imageBuffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const qrCode = jsQR(new Uint8ClampedArray(data), info.width, info.height);
+    if (!qrCode) return { success: false, message: '❌ ไม่พบ QR Code บนสลิป' };
 
+    const meta = await sharp(imageBuffer).metadata();
+    const width = meta.width || 1000;
+    const height = meta.height || 1400;
+
+    // 1. อ่านภาพเต็มเพื่อเช็กชื่อบัญชีร้าน + เก็บตัวเลขยอดเงิน
+    const fullBuffer = await sharp(imageBuffer)
+      .resize({ width: 1000 })
+      .grayscale()
+      .normalize()
+      .toBuffer();
+
+    const fullResult = await Tesseract.recognize(fullBuffer, 'tha+eng');
+    const rawFullText = fullResult.data.text || '';
+    const compactText = rawFullText.replace(/\s+/g, '').toLowerCase();
+
+    const isMySlip = compactText.includes('8515') || compactText.includes('อภิวรรธน์') || compactText.includes('ภู่ถาวร');
+    if (!isMySlip) {
+      return { success: false, message: '❌ สลิปนี้ไม่ได้โอนเข้าบัญชีของร้านค้า' };
+    }
+
+    // 2. เช็กยอดเงินจากภาพเต็มก่อน + ครอปโซนกลาง (25%-70%) และโซนบน (0%-40%) แบบเว็บ Ticket
+    let allCandidates = extractSlipAmountCandidates(rawFullText);
+    let matchedAmount = allCandidates.find(c => Math.abs(c - targetAmount) <= 0.01);
+
+    if (matchedAmount === undefined && height >= 200) {
+      try {
+        const midTop = Math.floor(height * 0.22);
+        const midHeight = Math.max(100, Math.floor(height * 0.48));
+        const midBuffer = await sharp(imageBuffer)
+          .extract({ left: 0, top: midTop, width, height: Math.min(midHeight, height - midTop) })
+          .resize({ width: 900 })
+          .grayscale()
+          .normalize()
+          .toBuffer();
+        const midRes = await Tesseract.recognize(midBuffer, 'eng');
+        const midCands = extractSlipAmountCandidates(midRes.data.text);
+        allCandidates = [...midCands, ...allCandidates];
+        matchedAmount = midCands.find(c => Math.abs(c - targetAmount) <= 0.01);
+      } catch (e) {}
+    }
+
+    if (matchedAmount === undefined && height >= 200) {
+      try {
+        const topHeight = Math.max(100, Math.floor(height * 0.40));
+        const topBuffer = await sharp(imageBuffer)
+          .extract({ left: 0, top: 0, width, height: Math.min(topHeight, height) })
+          .resize({ width: 900 })
+          .grayscale()
+          .normalize()
+          .toBuffer();
+        const topRes = await Tesseract.recognize(topBuffer, 'eng');
+        const topCands = extractSlipAmountCandidates(topRes.data.text);
+        allCandidates = [...topCands, ...allCandidates];
+        matchedAmount = topCands.find(c => Math.abs(c - targetAmount) <= 0.01);
+      } catch (e) {}
+    }
+
+    if (matchedAmount === undefined) {
+      if (allCandidates.length > 0) {
+        return {
+          success: false,
+          message: `❌ ยอดเงินในสลิป (฿${allCandidates[0].toFixed(2)}) ไม่ตรงกับยอดที่ระบุ (฿${targetAmount.toFixed(2)})`
+        };
+      }
+      return {
+        success: false,
+        message: '❌ ไม่สามารถอ่านยอดเงินจากสลิปได้ กรุณาอัปโหลดรูปสลิปที่คมชัดเต็มใบ'
+      };
+    }
+
+    return { success: true, payload: qrCode.data, amount: targetAmount };
   } catch (err) {
     return { success: false, message: 'ระบบอ่านสลิปขัดข้อง โปรดลองรูปสลิปที่ชัดเจนขึ้น' };
   }
@@ -587,6 +664,136 @@ app.post('/api/refill/verify', verifyToken, upload.single('slip'), async (req, r
 
     res.json({ success: true, newBalance: user.balance, message: `เติมเงินสำเร็จ! ยอด ${amount} บาท` });
   } catch (err) { res.status(500).json({ message: 'เกิดข้อผิดพลาดในการเติมเงิน' }); }
+});
+
+// ==========================================
+// 📱 ระบบส่งสลิปผ่านมือถือด้วย QR Code (Mobile Slip Upload Session)
+// ==========================================
+const mobileRefillSessions = new Map();
+
+function cleanupMobileSessions() {
+  const now = Date.now();
+  for (const [id, s] of mobileRefillSessions.entries()) {
+    if (s.expiresAt < now) mobileRefillSessions.delete(id);
+  }
+}
+
+app.post('/api/refill/mobile-session', verifyToken, async (req, res) => {
+  try {
+    cleanupMobileSessions();
+    const crypto = require('crypto');
+    const amount = parseFloat(req.body.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ message: 'กรุณาระบุยอดเงินที่ถูกต้อง' });
+    }
+    const user = await User.findById(req.userId).select('username tag');
+    if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
+
+    const sessionId = crypto.randomBytes(12).toString('hex');
+    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 นาที
+    const uploadUrl = `https://www.societyxshop.in.th/mobile-slip.html?session=${sessionId}`;
+    const qrImage = await qrcode.toDataURL(uploadUrl, { width: 320, margin: 2 });
+
+    mobileRefillSessions.set(sessionId, {
+      sessionId,
+      userId: String(user._id),
+      username: user.username,
+      tag: user.tag || '0000',
+      amount,
+      status: 'waiting',
+      message: '',
+      newBalance: null,
+      expiresAt
+    });
+
+    res.json({ success: true, sessionId, uploadUrl, qrImage, amount, expiresAt });
+  } catch (err) {
+    res.status(500).json({ message: 'ไม่สามารถสร้างลิงก์ส่งสลิปผ่านมือถือได้' });
+  }
+});
+
+app.get('/api/refill/mobile-session/:sessionId', (req, res) => {
+  cleanupMobileSessions();
+  const s = mobileRefillSessions.get(req.params.sessionId);
+  if (!s) {
+    return res.status(404).json({ ok: false, expired: true, message: 'ลิงก์ส่งสลิปหมดอายุหรือไม่ถูกต้อง กรุณาสร้าง QR ใหม่บนหน้าเว็บหลัก' });
+  }
+  res.json({
+    ok: true,
+    sessionId: s.sessionId,
+    username: s.username,
+    amount: s.amount,
+    status: s.status,
+    message: s.message,
+    newBalance: s.newBalance,
+    expiresAt: s.expiresAt
+  });
+});
+
+app.post('/api/refill/mobile-session/:sessionId/upload', upload.single('slip'), async (req, res) => {
+  try {
+    cleanupMobileSessions();
+    const s = mobileRefillSessions.get(req.params.sessionId);
+    if (!s) {
+      return res.status(404).json({ success: false, message: '❌ ลิงก์ส่งสลิปหมดอายุแล้ว กรุณาสแกน QR ใหม่' });
+    }
+    if (s.status === 'verified') {
+      return res.status(400).json({ success: false, message: '✓ รายการนี้เติมเงินสำเร็จไปแล้ว' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: 'กรุณาเลือกรูปสลิป' });
+    }
+
+    const slipResult = await verifySlip(req.file.buffer, s.amount);
+    if (!slipResult.success) {
+      return res.status(400).json({ success: false, message: slipResult.message });
+    }
+
+    const existingSlip = await Refill.findOne({ qrPayload: slipResult.payload, status: 'verified' });
+    if (existingSlip) {
+      return res.status(400).json({ success: false, message: '❌ สลิปนี้ถูกใช้งานไปแล้ว!' });
+    }
+
+    const user = await User.findById(s.userId);
+    if (!user) return res.status(404).json({ success: false, message: 'ไม่พบบัญชีผู้ใช้' });
+
+    user.balance += slipResult.amount;
+    await user.save();
+
+    const refill = new Refill({
+      userId: user._id,
+      amount: slipResult.amount,
+      status: 'verified',
+      qrPayload: slipResult.payload,
+      slipImage: 'mobile-uploaded'
+    });
+    await refill.save();
+
+    s.status = 'verified';
+    s.newBalance = user.balance;
+    s.message = `เติมเงินสำเร็จ! ยอด ฿${slipResult.amount.toFixed(2)}`;
+
+    io.emit('mobileRefillCompleted', {
+      sessionId: s.sessionId,
+      userId: String(user._id),
+      amount: slipResult.amount,
+      newBalance: user.balance
+    });
+
+    sendDiscordAlert(
+      "💰 มีการเติมเงินผ่านมือถือ!",
+      `**ผู้ใช้:** ${user.username}#${user.tag || '0000'}\n**ยอดเงิน:** ฿${slipResult.amount.toFixed(2)}\n**ยอดเงินคงเหลือปัจจุบัน:** ฿${user.balance.toFixed(2)}`,
+      3447003
+    );
+
+    res.json({
+      success: true,
+      newBalance: user.balance,
+      message: `เติมเงินสำเร็จ! ยอด ฿${slipResult.amount.toFixed(2)} เข้าบัญชีเรียบร้อย`
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'เกิดข้อผิดพลาดในการตรวจสอบสลิป' });
+  }
 });
 
 app.get('/api/refill/history', verifyToken, async (req, res) => {

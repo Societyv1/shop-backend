@@ -61,12 +61,89 @@ async function sendDiscordAlert(title, description, color) {
   }
 }
 
+app.set('trust proxy', 1);
+
 app.use(cors({
   origin: '*', 
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 app.use(express.json());
+
+// 🛡️ ระบบ Rate Limit ฝั่ง Backend (กันบอทยิงล็อกอิน/สมัครสมาชิก/เดาโค้ด/ยิงสลิปรัวๆ โดยลูกค้าไม่ต้องติ๊ก Captcha)
+function createRateLimiter({ windowMs, max, message, keyPrefix }) {
+  const store = new Map();
+
+  // ล้างข้อมูลหมดอายุอัตโนมัติทุก 5 นาที กันหน่วยความจำเต็ม
+  setInterval(() => {
+    const now = Date.now();
+    for (const [k, entry] of store.entries()) {
+      if (now > entry.resetAt) store.delete(k);
+    }
+  }, 5 * 60 * 1000).unref();
+
+  return (req, res, next) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    let entry = store.get(key);
+
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 1, resetAt: now + windowMs };
+      store.set(key, entry);
+      return next();
+    }
+
+    entry.count += 1;
+    if (entry.count > max) {
+      const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        success: false,
+        message: message || `คุณส่งคำขอถี่เกินไป กรุณารอสักครู่ (${retrySec} วินาที) แล้วลองใหม่อีกครั้ง`
+      });
+    }
+    return next();
+  };
+}
+
+const authLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'auth',
+  message: '⚠️ พยายามเข้าสู่ระบบ/สมัครสมาชิกถี่เกินไป กรุณารอสักครู่แล้วลองใหม่'
+});
+
+const redeemSlipLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  keyPrefix: 'redeem_slip',
+  message: '⚠️ ส่งคำขอตรวจโค้ด/สลิปถี่เกินไป กรุณารอสักครู่แล้วลองใหม่'
+});
+
+const orderLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'order',
+  message: '⚠️ กดสั่งซื้อถี่เกินไป กรุณารอสักครู่แล้วลองใหม่'
+});
+
+const apiGeneralLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 200,
+  keyPrefix: 'api',
+  message: '⚠️ มีการเชื่อมต่อถี่เกินไป กรุณารอสักครู่'
+});
+
+app.use('/api/', apiGeneralLimiter);
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/signup', authLimiter);
+app.use('/api/auth/forgot-password', authLimiter);
+app.use('/api/auth/discord', authLimiter);
+app.use('/api/refill/redeem-code', redeemSlipLimiter);
+app.use('/api/coupons/validate', redeemSlipLimiter);
+app.use('/api/refill/verify-slip', redeemSlipLimiter);
+app.use('/api/orders', (req, res, next) => req.method === 'POST' ? orderLimiter(req, res, next) : next());
 
 const upload = multer({ 
   storage: multer.memoryStorage(),

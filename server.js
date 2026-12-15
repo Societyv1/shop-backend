@@ -303,35 +303,24 @@ app.post('/api/auth/login', async (req, res) => {
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
     const { email } = req.body;
-    const user = await User.findOne({ email });
+    const cleanEmail = (email || '').trim();
+    if (!cleanEmail) return res.status(400).json({ message: 'กรุณากรอกอีเมล' });
+
+    const user = await User.findOne({ email: cleanEmail });
     if (!user) return res.status(400).json({ message: 'ไม่พบอีเมลนี้ในระบบ' });
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    user.resetCode = otp;
-    user.resetCodeExpires = Date.now() + 15 * 60 * 1000;
-    await user.save();
+    sendDiscordAlert(
+      "🔐 มีคำขอรีเซ็ตรหัสผ่าน!",
+      `**ผู้ใช้:** ${user.username}#${user.tag || '0000'}\n**อีเมล:** ${user.email}\n👉 เข้าไปกดปุ่ม **🔑 รีเซ็ตรหัสผ่าน** ให้ลูกค้าในหน้า **จัดการหลังบ้าน** ได้เลยครับ`,
+      16766720
+    );
 
-    const mailOptions = {
-      from: `"SOCIETYxSHOP" <${EMAIL_USER}>`, 
-      to: user.email,
-      subject: 'รหัสผ่านใหม่ (OTP) สำหรับ SOCIETYxSHOP',
-      html: `
-        <div style="font-family: sans-serif; background-color: #111; color: #fff; padding: 30px; border-radius: 10px; max-width: 500px; margin: 0 auto;">
-          <h2 style="color: #d4af37; text-align: center;">SOCIETYxSHOP</h2>
-          <p>สวัสดีคุณ <b>${user.username}</b>,</p>
-          <p>คุณได้ทำการขอรีเซ็ตรหัสผ่าน รหัส OTP 6 หลักของคุณคือ:</p>
-          <div style="background-color: #222; padding: 15px; text-align: center; border-radius: 8px; margin: 20px 0;">
-            <h1 style="color: #d4af37; letter-spacing: 10px; margin: 0;">${otp}</h1>
-          </div>
-        </div>
-      `
-    };
-
-    await transporter.sendMail(mailOptions);
-    res.json({ success: true, message: 'ส่งรหัส OTP ไปที่อีเมลแล้ว!' });
+    res.json({
+      success: true,
+      message: 'ส่งคำขอถึงแอดมินแล้ว! กรุณาทัก Discord เพื่อรับรหัสผ่านใหม่จากแอดมิน'
+    });
   } catch (err) {
-    console.error('❌ OTP Email Error:', err.code || '', err.message);
-    res.status(500).json({ message: `เกิดข้อผิดพลาดในการส่งอีเมล (${err.code || 'SMTP_ERROR'})` });
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการส่งคำขอ' });
   }
 });
 
@@ -1073,6 +1062,37 @@ app.post('/api/admin/users/balance', verifyToken, verifyAdmin, async (req, res) 
     res.json({ success: true, message: `อัปเดตยอดเงินให้ ${user.username}#${user.tag} เป็น ฿${user.balance} สำเร็จ!` });
   } catch (err) {
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการอัปเดตยอดเงิน' });
+  }
+});
+
+// 🔑 แอดมินตั้งรหัสผ่านใหม่ให้ลูกค้าโดยตรงจากหน้าหลังบ้าน (ไม่ต้องง้อเมล OTP)
+app.post('/api/admin/users/:id/reset-password', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { newPassword } = req.body;
+    if (!newPassword || String(newPassword).trim().length < 4) {
+      return res.status(400).json({ message: 'กรุณาระบุรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร' });
+    }
+
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งานนี้' });
+
+    user.password = await bcrypt.hash(String(newPassword).trim(), 10);
+    user.resetCode = null;
+    user.resetCodeExpires = null;
+    await user.save();
+
+    sendDiscordAlert(
+      "🔑 แอดมินรีเซ็ตรหัสผ่านสำเร็จ",
+      `**ผู้ใช้:** ${user.username}#${user.tag || '0000'}\n**อีเมล:** ${user.email}`,
+      3066993
+    );
+
+    res.json({
+      success: true,
+      message: `ตั้งรหัสผ่านใหม่ให้ ${user.username}#${user.tag || '0000'} สำเร็จ!`
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการรีเซ็ตรหัสผ่าน' });
   }
 });
 

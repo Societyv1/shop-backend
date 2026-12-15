@@ -735,10 +735,16 @@ app.get('/api/products/:id/rental-rates', verifyToken, async (req, res) => {
   }
 });
 
-// 🔥 ดึงรายการสั่งซื้อล่าสุดแบบ Real-time สำหรับหน้าแรก (ซ่อนชื่อผู้ใช้บางส่วนเพื่อความเป็นส่วนตัว)
+// 🔥 ดึงรายการสั่งซื้อล่าสุดแบบ Real-time สำหรับหน้าแรก (ไม่รวมออเดอร์จากไอดีแอดมิน)
 app.get('/api/recent-orders', async (req, res) => {
   try {
-    const recentOrders = await Order.find({ status: 'completed' })
+    const adminUsers = await User.find({ isAdmin: true }).select('_id').lean();
+    const adminIds = adminUsers.map(u => u._id);
+
+    const recentOrders = await Order.find({
+      status: 'completed',
+      userId: { $nin: adminIds }
+    })
       .sort({ createdAt: -1 })
       .limit(10)
       .lean();
@@ -920,8 +926,10 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     product.soldCount += 1;
     await product.save();
 
-    const buyerName = updatedUser.username.length > 4 ? updatedUser.username.substring(0, 2) + '****' + updatedUser.username.slice(-2) : updatedUser.username.substring(0, 1) + '***';
-    io.emit('productSold', { productId: product._id, productName: product.name, newSoldCount: product.soldCount, productImage: product.image, buyerName: buyerName, time: new Date().toLocaleString('th-TH') });
+    if (!updatedUser.isAdmin) {
+      const buyerName = updatedUser.username.length > 4 ? updatedUser.username.substring(0, 2) + '****' + updatedUser.username.slice(-2) : updatedUser.username.substring(0, 1) + '***';
+      io.emit('productSold', { productId: product._id, productName: product.name, newSoldCount: product.soldCount, productImage: product.image, buyerName: buyerName, time: new Date().toLocaleString('th-TH') });
+    }
 
     let discordMsg = `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ผู้ซื้อ:** ${updatedUser.username}#${updatedUser.tag || '0000'}\n**สินค้า:** ${safeProductName}\n**ราคา:** ฿${finalPrice.toFixed(2)}`;
     if (assignedKey) discordMsg += `\n**ข้อมูลจัดส่ง:** \`${assignedKey}\``;

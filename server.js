@@ -177,6 +177,7 @@ const productSchema = new mongoose.Schema({
   price: Number, 
   badge: String, 
   image: String,
+  videoUrl: { type: String, default: '' },
   soldCount: { type: Number, default: 0 },
   is499k: { type: Boolean, default: false }, 
   apiProductId: { type: String, default: null }, 
@@ -707,7 +708,7 @@ const handleUpdateProduct = async (req, res) => {
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
-    const { name, description, category, price, newPrice, badge, image, apiStock, isPinned, denuvo, is499k } = req.body;
+    const { name, description, category, price, newPrice, badge, image, videoUrl, apiStock, isPinned, denuvo, is499k } = req.body;
 
     const targetPrice = price !== undefined ? price : newPrice;
     let priceChanged = false;
@@ -727,6 +728,7 @@ const handleUpdateProduct = async (req, res) => {
     if (category !== undefined) product.category = category;
     if (badge !== undefined) product.badge = badge;
     if (image !== undefined) product.image = image;
+    if (videoUrl !== undefined) product.videoUrl = String(videoUrl || '').trim();
     if (apiStock !== undefined) product.apiStock = parseInt(apiStock) || 0;
     if (isPinned !== undefined) product.isPinned = Boolean(isPinned);
     if (denuvo !== undefined) product.denuvo = Boolean(denuvo);
@@ -790,7 +792,7 @@ app.post('/api/admin/products/:id/delete', verifyToken, verifyAdmin, handleDelet
 // 📌 เพิ่มสินค้าใหม่เข้าระบบ (Admin)
 const handleCreateProduct = async (req, res) => {
   try {
-    const { name, description, category, price, badge, image, isPinned, is499k, apiProductId, apiStock, denuvo } = req.body;
+    const { name, description, category, price, badge, image, videoUrl, isPinned, is499k, apiProductId, apiStock, denuvo } = req.body;
     if (!name || price === undefined || isNaN(parseFloat(price)) || parseFloat(price) < 0) {
       return res.status(400).json({ message: 'กรุณากรอกชื่อสินค้าและราคาที่ถูกต้อง (ต้องเป็นตัวเลขและไม่ต่ำกว่า 0)' });
     }
@@ -802,6 +804,7 @@ const handleCreateProduct = async (req, res) => {
       price: parseFloat(price),
       badge: badge || '',
       image: image || '/images/5.jpg',
+      videoUrl: String(videoUrl || '').trim(),
       isPinned: Boolean(isPinned),
       is499k: Boolean(is499k),
       apiProductId: apiProductId || null,

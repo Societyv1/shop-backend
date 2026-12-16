@@ -182,6 +182,7 @@ const productSchema = new mongoose.Schema({
   is499k: { type: Boolean, default: false }, 
   apiProductId: { type: String, default: null }, 
   apiStock: { type: Number, default: 0 },
+  costPrice: { type: Number, default: null },
   denuvo: { type: Boolean, default: false },
   isPinned: { type: Boolean, default: false }, // สำหรับปักหมุดเกมฮิต
   isCustomPrice: { type: Boolean, default: false } // ป้องกัน sync-499k เขียนทับราคาที่แอดมินปรับเอง
@@ -230,9 +231,16 @@ const announcementSchema = new mongoose.Schema({
 const orderSchema = new mongoose.Schema({
   userId: mongoose.Schema.Types.ObjectId,
   orderCode: { type: String, unique: true, sparse: true, index: true },
+  productId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  apiProductId: { type: String, default: null },
+  is499k: { type: Boolean, default: false },
+  costPrice: { type: Number, default: null },
+  durationDays: { type: Number, default: null },
+  requestedStartAt: { type: Date, default: null },
+  requestedAccountId: { type: String, default: null },
   productName: String, price: Number, licenseKey: { type: String, default: null },
   apiOrderNo: { type: String, default: null },
-  status: { type: String, enum: ['pending', 'completed'], default: 'pending' },
+  status: { type: String, enum: ['pending', 'pending_499k', 'completed', 'refunded'], default: 'pending' },
   ticketClaimed: { type: Boolean, default: false },
   claimedAt: { type: Date, default: null },
   claimedByDiscordId: { type: String, default: null },
@@ -1652,6 +1660,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
 
     // 🛡️ คำนวณราคาจริงที่ฝั่ง Backend เสมอ (ห้ามเชื่อค่า price จากหน้าบ้าน)
     let finalPrice = Number(product.price);
+    let orderCostPrice = product.is499k ? (Number.isFinite(Number(product.costPrice)) && product.costPrice !== null ? Number(product.costPrice) : Math.max(0, finalPrice - 15)) : null;
     const parsedDurationDays = durationDays ? parseInt(durationDays, 10) : null;
     let chosenRentalStart = null;
     let chosenAccountId = accountId !== undefined && accountId !== null && accountId !== '' ? accountId : null;
@@ -1706,6 +1715,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       }
       const rateData = targetAccount.rates[String(parsedDurationDays)];
       const rawPrice = Number(rateData.web_price || rateData.price);
+      orderCostPrice = rawPrice;
       let profit = 15;
       if (rawPrice >= 150) profit = 50;
       else if (rawPrice >= 80) profit = 30;
@@ -1759,11 +1769,59 @@ app.post('/api/orders', verifyToken, async (req, res) => {
 
       const apiData = await response.json();
 
-      // 🔥 ถ้า 499K ตีกลับว่าพัง / เต็ม / หรือ Error ใดๆ ให้ดีดออกทันที (เงินลูกค้าจะไม่ถูกหักสักบาท!)
+      // 🔥 ถ้า 499K ตีกลับว่าเงินไม่พอ (INSUFFICIENT_BALANCE) -> รับออเดอร์เข้าคิวรอจัดส่งให้ลูกค้าทันที ไม่ต้องเสียลูกค้า!
       if (!apiData.success) {
         if (apiData.error?.code === 'INSUFFICIENT_BALANCE') {
-          sendDiscordAlert("🚨 ฉุกเฉิน! เงินทุน 499K หมด!", `บอสครับ! ลูกค้าชื่อ ${user.username} พยายามซื้อ **${safeProductName}** แต่เงินทุนในเว็บ 499K ไม่พอตัด!`, 16711680); 
-          return res.status(400).json({ message: `ระบบขัดข้องชั่วคราว (แจ้งแอดมินแล้ว) กรุณาลองใหม่ภายหลัง` });
+          const updatedUserPending = await User.findOneAndUpdate(
+            { _id: req.userId, balance: { $gte: finalPrice } },
+            { $inc: { balance: -finalPrice } },
+            { new: true }
+          );
+          if (!updatedUserPending) {
+            return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
+          }
+
+          const pendingCode = 'SOC-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+          const topupNeeded = Number.isFinite(orderCostPrice) ? orderCostPrice : Math.max(0, finalPrice - 15);
+          const expectedProfit = Math.max(0, finalPrice - topupNeeded);
+
+          const pendingOrder = new Order({
+            userId: updatedUserPending._id,
+            orderCode: pendingCode,
+            productId: product._id,
+            apiProductId: product.apiProductId,
+            is499k: true,
+            costPrice: topupNeeded,
+            durationDays: parsedDurationDays,
+            requestedStartAt: chosenRentalStart,
+            requestedAccountId: chosenAccountId !== null ? String(chosenAccountId) : null,
+            productName: safeProductName,
+            price: finalPrice,
+            licenseKey: null,
+            apiOrderNo: null,
+            status: 'pending_499k'
+          });
+          await pendingOrder.save();
+
+          sendDiscordAlert(
+            "🔔 มีออเดอร์ 499K รอเติมเงินจัดส่ง!",
+            `**รหัสคำสั่งซื้อ:** \`#${pendingCode}\`\n**ลูกค้า:** ${updatedUserPending.username}#${updatedUserPending.tag || '0000'}\n**สินค้า:** ${safeProductName}\n` +
+            `────────────────────\n` +
+            `💵 **ลูกค้าจ่ายแล้ว:** \`฿${finalPrice.toFixed(2)}\`\n` +
+            `🏦 **ยอดที่ต้องเติมเข้า 499K:** **\`฿${topupNeeded.toFixed(2)}\`**\n` +
+            `💰 **กำไรสุทธิของคุณ:** \`+฿${expectedProfit.toFixed(2)}\`\n` +
+            `────────────────────\n` +
+            `📌 **ขั้นตอนทำรายการ:**\n1. เติมเงินเข้าเว็บ 499K จำนวน **฿${topupNeeded.toFixed(2)}**\n2. เข้าหน้า **👑 จัดการหลังบ้าน → ⏳ คิวรอส่ง 499K**\n3. กดปุ่ม **🚀 ส่งของ 499K อัตโนมัติ** ระบบจะส่งไอดีให้ลูกค้าทันที!`,
+            16753920
+          );
+
+          return res.json({
+            message: 'ชำระเงินสำเร็จ! แอดมินกำลังจัดเตรียมบัญชี Steam ให้คุณ (ตรวจสอบได้ที่หน้าประวัติคำสั่งซื้อ)',
+            orderId: pendingOrder._id,
+            orderCode: pendingOrder.orderCode,
+            pending499k: true,
+            newBalance: updatedUserPending.balance
+          });
         }
         return res.status(400).json({ message: `❌ 499K: ${apiData.error?.message || 'สั่งซื้อล้มเหลว'}` });
       }
@@ -1849,6 +1907,161 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     res.json({ message: 'สั่งซื้อสำเร็จ', orderId: order._id, orderCode: order.orderCode, licenseKey: assignedKey, newBalance: updatedUser.balance });
   } catch (err) {
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการสั่งซื้อ' });
+  }
+});
+
+// ==========================================
+// ⏳ ระบบคิวออเดอร์รอส่ง 499K (กรณีเงินทุนใน 499K ยังไม่พอ -> เติมแล้วกดส่ง 1 คลิก)
+// ==========================================
+app.get('/api/admin/pending-499k', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const pendingOrders = await Order.find({ status: 'pending_499k' }).sort({ createdAt: -1 }).lean();
+    const userIds = [...new Set(pendingOrders.map(o => String(o.userId)))];
+    const users = await User.find({ _id: { $in: userIds } }).select('username tag email').lean();
+    const userMap = new Map(users.map(u => [String(u._id), u]));
+
+    const enriched = pendingOrders.map(o => {
+      const u = userMap.get(String(o.userId));
+      const paid = Number(o.price) || 0;
+      const cost = Number.isFinite(Number(o.costPrice)) && o.costPrice !== null ? Number(o.costPrice) : Math.max(0, paid - 15);
+      return {
+        ...o,
+        buyerUsername: u ? u.username : 'Unknown',
+        buyerTag: u ? u.tag : '',
+        buyerEmail: u ? u.email : '',
+        topupNeeded: cost,
+        expectedProfit: Math.max(0, paid - cost)
+      };
+    });
+
+    res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ message: 'ดึงรายการคิวรอส่ง 499K ไม่สำเร็จ' });
+  }
+});
+
+app.post('/api/admin/orders/:id/fulfill-499k', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'ไม่พบคำสั่งซื้อนี้' });
+    if (order.status !== 'pending_499k') {
+      return res.status(400).json({ message: 'คำสั่งซื้อนี้ถูกดำเนินการไปแล้ว' });
+    }
+
+    let apiProdId = order.apiProductId;
+    let product = order.productId ? await Product.findById(order.productId) : null;
+    if (!apiProdId && product) apiProdId = product.apiProductId;
+    if (!apiProdId) return res.status(400).json({ message: 'ไม่พบรหัสสินค้า 499K ของออเดอร์นี้' });
+
+    const payload499k = {
+      product_id: apiProdId,
+      ref: crypto.randomUUID()
+    };
+
+    if (order.durationDays) {
+      payload499k.type = 'rental';
+      payload499k.duration_days = order.durationDays;
+      const now = new Date();
+      let startObj = order.requestedStartAt ? new Date(order.requestedStartAt) : new Date(now);
+      if (isNaN(startObj.getTime()) || startObj < now) {
+        startObj = new Date(now);
+      }
+      startObj.setMinutes(startObj.getMinutes() >= 30 ? 30 : 0, 0, 0);
+      payload499k.start_at = startObj.toISOString();
+      if (order.requestedAccountId) {
+        payload499k.account_id = Number.isFinite(Number(order.requestedAccountId))
+          ? Number(order.requestedAccountId)
+          : order.requestedAccountId;
+      }
+    }
+
+    const response = await fetch('https://store.499k-network.com/api/v1/orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.API_499K_KEY}` },
+      body: JSON.stringify(payload499k)
+    });
+    const apiData = await response.json();
+
+    if (!apiData.success) {
+      if (apiData.error?.code === 'INSUFFICIENT_BALANCE') {
+        const need = order.costPrice ? `฿${Number(order.costPrice).toFixed(2)}` : 'ตามต้นทุน';
+        return res.status(400).json({ message: `❌ เงินในเว็บ 499K ยังไม่พอ (กรุณาเติมเข้า 499K อย่างน้อย ${need} แล้วกดส่งอีกครั้ง)` });
+      }
+      return res.status(400).json({ message: `❌ 499K: ${apiData.error?.message || 'ส่งของไม่สำเร็จ'}` });
+    }
+
+    const account = apiData.data?.account;
+    order.apiOrderNo = apiData.data?.order_no || null;
+    if (apiData.data && apiData.data.start_at && apiData.data.end_at) {
+      order.startAt = new Date(apiData.data.start_at);
+      order.expiresAt = new Date(apiData.data.end_at);
+    }
+    order.licenseKey = account
+      ? `ID: ${account.username} | Pass: ${account.password}`
+      : 'ID: รอระบบ 499K จัดสรร (ทักดิสคอร์ดแอดมินหากไม่ขึ้น)';
+    order.status = 'completed';
+    await order.save();
+
+    if (product) {
+      product.soldCount += 1;
+      product.apiStock = Math.max(0, (product.apiStock || 0) - 1);
+      await product.save();
+    }
+
+    const buyer = await User.findById(order.userId).select('username tag').lean();
+    io.emit('orderFulfilled', {
+      userId: String(order.userId),
+      orderId: String(order._id),
+      orderCode: order.orderCode,
+      productName: order.productName
+    });
+
+    sendDiscordAlert(
+      "✅ ส่งของ 499K ให้ลูกค้าสำเร็จแล้ว!",
+      `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ลูกค้า:** ${buyer ? `${buyer.username}#${buyer.tag || '0000'}` : order.userId}\n**สินค้า:** ${order.productName}\n**ข้อมูลจัดส่ง:** \`${order.licenseKey}\``,
+      65280
+    );
+
+    res.json({ success: true, message: `✓ ส่งบัญชี Steam ให้ออเดอร์ #${order.orderCode} สำเร็จแล้ว!`, order });
+  } catch (err) {
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการส่งของ 499K: ' + err.message });
+  }
+});
+
+app.post('/api/admin/orders/:id/refund-499k', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'ไม่พบคำสั่งซื้อนี้' });
+    if (order.status !== 'pending_499k') {
+      return res.status(400).json({ message: 'คำสั่งซื้อนี้ไม่ได้อยู่ในสถานะรอส่ง 499K' });
+    }
+
+    order.status = 'refunded';
+    await order.save();
+
+    const refundedUser = await User.findByIdAndUpdate(
+      order.userId,
+      { $inc: { balance: Number(order.price) || 0 } },
+      { new: true }
+    );
+
+    io.emit('orderFulfilled', {
+      userId: String(order.userId),
+      orderId: String(order._id),
+      orderCode: order.orderCode,
+      productName: order.productName,
+      refunded: true
+    });
+
+    sendDiscordAlert(
+      "↩️ ยกเลิกและคืนเงินออเดอร์ 499K แล้ว",
+      `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ลูกค้า:** ${refundedUser ? `${refundedUser.username}#${refundedUser.tag || '0000'}` : order.userId}\n**สินค้า:** ${order.productName}\n**คืนเงินเข้ากระเป๋า:** ฿${Number(order.price || 0).toFixed(2)}`,
+      15158332
+    );
+
+    res.json({ success: true, message: `✓ ยกเลิกและคืนเงิน ฿${Number(order.price || 0).toFixed(2)} เข้ากระเป๋าลูกค้าเรียบร้อยแล้ว` });
+  } catch (err) {
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการคืนเงิน' });
   }
 });
 
@@ -2119,6 +2332,7 @@ async function runSync499k() {
         }
         existingProduct.image = p.image || '/images/5.jpg';
         existingProduct.apiStock = parseInt(p.stock) || 0;
+        existingProduct.costPrice = rawPrice;
         existingProduct.denuvo = p.denuvo || false;
         existingProduct.badge = customBadge;
         await existingProduct.save();
@@ -2139,6 +2353,7 @@ async function runSync499k() {
           is499k: true,
           apiProductId: String(p.product_id),
           apiStock: parseInt(p.stock) || 0,
+          costPrice: rawPrice,
           denuvo: p.denuvo || false
         });
         await newProduct.save();

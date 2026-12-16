@@ -2193,7 +2193,7 @@ async function initializeData() {
   if (count === 0) {
     await Product.insertMany([
       { name: 'Fast Loot', category: 'PUBG PC', price: 79, description: 'เก็บของไวใช้ได้กับหน้าจอ 1920x1080 กับ 1728x1080 เท่านั้น', badge: 'HOT', image: '/images/1.gif' , soldCount: 11 },
-      { name: 'Macro External', category: 'PUBG PC', price: 149, description: 'ใช้งานผ่านเว็บไซต์ สามารถปรับความแรงในการดึงมาโครได้ตามอิสระ', badge: 'NEW', image: '/images/4.jpg', soldCount: 5 },
+      { name: 'Macro External', category: 'PUBG PC', price: 100, description: 'ไฟล์ .exe พกพา ใช้งานผ่านเว็บ ปรับความแรง & Key On/Off อิสระ\nถาวรตลอดชีพ ระบบล็อก HWID Key รับไฟล์และคีย์อัตโนมัติผ่านเว็บ Ticket', badge: 'ถาวร • ล็อก Key', image: '/images/4.jpg', soldCount: 5 },
       { name: 'Macro ALLMOUSE', category: 'PUBG PC', price: 199, description: 'สามารถใช้ได้กับเมาส์ทุกชนิด และมีตั้งค่าสำหรับDPI 400/800/1600', badge: 'HOT', image: '/images/2.gif', soldCount: 74 },
       { name: 'Special Pack', category: 'PUBG PC', price: 229, description: 'จะได้ตัวALLMOUSE พร้อมกับFAST LOOT คุ้มสุดๆ!!', badge: 'HOT', image: '/images/3.jpg', soldCount: 78 },
       { name: 'CMD SOCIETY', category: 'FIVEM', price: 29, description: 'ค่าขาว 100%', image: '/images/5.jpg', soldCount: 11 },
@@ -2319,6 +2319,30 @@ async function initializeData() {
   }
   if (addedTicketProds > 0) {
     console.log(`✅ เพิ่มสินค้าเชื่อมเว็บ Ticket (APEX/OW2/CS2) ใหม่จำนวน ${addedTicketProds} รายการเรียบร้อย!`);
+  }
+
+  // 🔥 อัปเดต Macro External ให้เป็นเวอร์ชันถาวรล็อก HWID Key ราคา 100 บาท (เชื่อมเว็บ Ticket)
+  const extProd = await Product.findOne({ name: { $regex: /macro\s*external/i } });
+  const extDesc = 'ไฟล์ .exe พกพา ใช้งานผ่านเว็บ ปรับความแรง & Key On/Off อิสระ\nถาวรตลอดชีพ ระบบล็อก HWID Key รับไฟล์และคีย์อัตโนมัติผ่านเว็บ Ticket';
+  if (extProd) {
+    if (extProd.price !== 100 || extProd.badge !== 'ถาวร • ล็อก Key') {
+      extProd.price = 100;
+      extProd.badge = 'ถาวร • ล็อก Key';
+      extProd.description = extDesc;
+      extProd.isCustomPrice = true;
+      await extProd.save();
+      console.log('✅ อัปเดต Macro External เป็น 100 บาท (ถาวร • ล็อก Key) เรียบร้อย!');
+    }
+  } else {
+    await new Product({
+      name: 'Macro External',
+      category: 'PUBG PC',
+      price: 100,
+      description: extDesc,
+      badge: 'ถาวร • ล็อก Key',
+      image: '/images/4.jpg',
+      isCustomPrice: true
+    }).save();
   }
 }
 

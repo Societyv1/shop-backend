@@ -228,6 +228,19 @@ const announcementSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
+// 📣 Popup โปรโมชันหน้าแรก (เปิด/ปิดและตั้งค่าได้จากหน้าหลังบ้าน)
+const sitePopupSchema = new mongoose.Schema({
+  key: { type: String, unique: true, default: 'main_popup' },
+  enabled: { type: Boolean, default: false },
+  title: { type: String, default: '' },
+  message: { type: String, default: '' },
+  imageUrl: { type: String, default: '' },
+  couponCode: { type: String, default: '' },
+  ctaText: { type: String, default: 'ไปหน้าร้านค้า' },
+  ctaPage: { type: String, default: 'shop' },
+  updatedAt: { type: Date, default: Date.now }
+});
+
 const orderSchema = new mongoose.Schema({
   userId: mongoose.Schema.Types.ObjectId,
   orderCode: { type: String, unique: true, sparse: true, index: true },
@@ -263,6 +276,7 @@ const Refill = mongoose.model('Refill', refillSchema);
 const PromoCode = mongoose.model('PromoCode', promoCodeSchema);
 const DiscountCoupon = mongoose.model('DiscountCoupon', discountCouponSchema);
 const Announcement = mongoose.model('Announcement', announcementSchema);
+const SitePopup = mongoose.model('SitePopup', sitePopupSchema);
 const Order = mongoose.model('Order', orderSchema);
 const Key = mongoose.model('Key', keySchema);
 
@@ -2062,6 +2076,86 @@ app.post('/api/admin/orders/:id/refund-499k', verifyToken, verifyAdmin, async (r
     res.json({ success: true, message: `✓ ยกเลิกและคืนเงิน ฿${Number(order.price || 0).toFixed(2)} เข้ากระเป๋าลูกค้าเรียบร้อยแล้ว` });
   } catch (err) {
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการคืนเงิน' });
+  }
+});
+
+// ==========================================
+// 📣 Popup โปรโมชันหน้าแรก & 📊 ประวัติออเดอร์/เติมเงินทั้งร้าน (Admin)
+// ==========================================
+app.get('/api/popup', async (req, res) => {
+  try {
+    const doc = await SitePopup.findOne({ key: 'main_popup' }).lean();
+    res.json(doc || { enabled: false, title: '', message: '', imageUrl: '', couponCode: '', ctaText: 'ไปหน้าร้านค้า', ctaPage: 'shop' });
+  } catch (err) {
+    res.json({ enabled: false });
+  }
+});
+
+app.post('/api/admin/popup', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { enabled, title, message, imageUrl, couponCode, ctaText, ctaPage } = req.body || {};
+    const updated = await SitePopup.findOneAndUpdate(
+      { key: 'main_popup' },
+      {
+        key: 'main_popup',
+        enabled: Boolean(enabled),
+        title: String(title || '').trim(),
+        message: String(message || '').trim(),
+        imageUrl: String(imageUrl || '').trim(),
+        couponCode: String(couponCode || '').trim().toUpperCase(),
+        ctaText: String(ctaText || 'ไปหน้าร้านค้า').trim(),
+        ctaPage: ['shop', 'refill', 'landing'].includes(ctaPage) ? ctaPage : 'shop',
+        updatedAt: new Date()
+      },
+      { upsert: true, new: true }
+    );
+    res.json({ success: true, popup: updated, message: updated.enabled ? 'เปิดใช้งาน Popup โปรโมชันแล้ว!' : 'ปิด Popup โปรโมชันเรียบร้อยแล้ว' });
+  } catch (err) {
+    res.status(500).json({ message: 'บันทึกการตั้งค่า Popup ไม่สำเร็จ' });
+  }
+});
+
+app.get('/api/admin/all-orders', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const orders = await Order.find().sort({ createdAt: -1 }).limit(150).lean();
+    const userIds = [...new Set(orders.map(o => String(o.userId)))];
+    const users = await User.find({ _id: { $in: userIds } }).select('username tag email').lean();
+    const userMap = new Map(users.map(u => [String(u._id), u]));
+
+    const enriched = orders.map(o => {
+      const u = userMap.get(String(o.userId));
+      return {
+        ...o,
+        buyerUsername: u ? u.username : 'Unknown',
+        buyerTag: u ? u.tag : '',
+        buyerEmail: u ? u.email : ''
+      };
+    });
+    res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ message: 'ดึงประวัติออเดอร์ทั้งร้านไม่สำเร็จ' });
+  }
+});
+
+app.get('/api/admin/all-refills', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const refills = await Refill.find().sort({ date: -1 }).limit(150).lean();
+    const userIds = [...new Set(refills.map(r => String(r.userId)))];
+    const users = await User.find({ _id: { $in: userIds } }).select('username tag email').lean();
+    const userMap = new Map(users.map(u => [String(u._id), u]));
+
+    const enriched = refills.map(r => {
+      const u = userMap.get(String(r.userId));
+      return {
+        ...r,
+        username: u ? u.username : 'Unknown',
+        tag: u ? u.tag : '',
+        email: u ? u.email : ''
+      };
+    });
+    res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ message: 'ดึงประวัติการเติมเงินทั้งร้านไม่สำเร็จ' });
   }
 });
 

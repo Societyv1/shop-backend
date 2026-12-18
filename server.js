@@ -164,6 +164,10 @@ const userSchema = new mongoose.Schema({
   avatar: { type: String, default: null },
   balance: { type: Number, default: 0 },
   isAdmin: { type: Boolean, default: false }, 
+  checkInDays: { type: Number, default: 0 },
+  checkInCycle: { type: Number, default: 1 },
+  totalCheckIns: { type: Number, default: 0 },
+  lastCheckInDate: { type: String, default: null },
   resetCode: { type: String, default: null },
   resetCodeExpires: { type: Date, default: null },
   createdAt: { type: Date, default: Date.now }
@@ -639,6 +643,123 @@ app.post('/api/auth/reset-password', async (req, res) => {
 app.get('/api/auth/profile', verifyToken, async (req, res) => {
   const user = await User.findById(req.userId).select('-password');
   res.json(user);
+});
+
+// ==========================================
+// 📅 ระบบเช็กอินรายวัน 7 วัน (Daily Login Rewards — เวลาไทย UTC+7 + กันปั๊ม IP)
+// ==========================================
+const CHECKIN_REWARDS = [
+  { day: 1, reward: 2, label: '2 เครดิต' },
+  { day: 2, reward: 0, label: 'สะสมวัน' },
+  { day: 3, reward: 0, label: 'สะสมวัน' },
+  { day: 4, reward: 3, label: '3 เครดิต' },
+  { day: 5, reward: 0, label: 'สะสมวัน' },
+  { day: 6, reward: 0, label: 'สะสมวัน' },
+  { day: 7, reward: 5, label: '5 เครดิต' }
+];
+
+const dailyCheckInIpMap = new Map(); // key: ip -> YYYY-MM-DD (Thai)
+
+function getThailandDateString() {
+  const now = new Date();
+  const thaiMs = now.getTime() + (7 * 60 * 60 * 1000);
+  const d = new Date(thaiMs);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+app.get('/api/checkin/status', verifyToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.userId).select('checkInDays checkInCycle totalCheckIns lastCheckInDate balance').lean();
+    if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
+
+    const todayThai = getThailandDateString();
+    const checkedInToday = user.lastCheckInDate === todayThai;
+    const rawDays = Number(user.checkInDays || 0);
+    const displayDays = (!checkedInToday && rawDays >= 7) ? 0 : rawDays;
+    const nextDay = displayDays >= 7 ? 1 : displayDays + 1;
+
+    res.json({
+      todayThai,
+      checkInDays: displayDays,
+      checkInCycle: Number(user.checkInCycle || 1),
+      totalCheckIns: Number(user.totalCheckIns || 0),
+      checkedInToday,
+      nextDay,
+      rewards: CHECKIN_REWARDS
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'ดึงข้อมูลเช็กอินไม่สำเร็จ' });
+  }
+});
+
+app.post('/api/checkin/claim', verifyToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.userId);
+    if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
+
+    const todayThai = getThailandDateString();
+    if (user.lastCheckInDate === todayThai) {
+      return res.status(400).json({ message: 'วันนี้คุณเช็กอินไปแล้ว กลับมาเช็กอินใหม่พรุ่งนี้นะครับ!' });
+    }
+
+    const clientIp = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+    if (!user.isAdmin && clientIp !== 'unknown' && dailyCheckInIpMap.get(clientIp) === todayThai) {
+      return res.status(429).json({ message: '⚠️ เครื่อง/อินเทอร์เน็ตนี้เช็กอินรับสิทธิ์ไปแล้ววันนี้ (จำกัด 1 บัญชี/วัน)' });
+    }
+
+    let currentDays = Number(user.checkInDays || 0);
+    let currentCycle = Number(user.checkInCycle || 1);
+    if (currentDays >= 7) {
+      currentDays = 0;
+      currentCycle += 1;
+    }
+
+    const claimedDay = currentDays + 1;
+    const rewardObj = CHECKIN_REWARDS[claimedDay - 1] || { day: claimedDay, reward: 0, label: 'สะสมวัน' };
+    const rewardAmount = Number(rewardObj.reward || 0);
+
+    user.checkInDays = claimedDay;
+    user.checkInCycle = currentCycle;
+    user.totalCheckIns = Number(user.totalCheckIns || 0) + 1;
+    user.lastCheckInDate = todayThai;
+    if (rewardAmount > 0) {
+      user.balance = Number(user.balance || 0) + rewardAmount;
+    }
+    await user.save();
+
+    if (!user.isAdmin && clientIp !== 'unknown') {
+      dailyCheckInIpMap.set(clientIp, todayThai);
+    }
+
+    if (rewardAmount > 0) {
+      sendDiscordAlert(
+        "📅 เช็กอินรายวันรับเครดิตฟรี!",
+        `**ผู้ใช้:** ${user.username}#${user.tag || '0000'}\n**เช็กอิน:** วันที่ ${claimedDay}/7 (รอบที่ ${currentCycle})\n**ได้รับเครดิต:** +฿${rewardAmount}\n**ยอดเงินปัจจุบัน:** ฿${user.balance.toFixed(2)}`,
+        16766720
+      );
+    }
+
+    res.json({
+      success: true,
+      day: claimedDay,
+      reward: rewardAmount,
+      newBalance: user.balance,
+      checkInDays: claimedDay,
+      checkInCycle: currentCycle,
+      totalCheckIns: user.totalCheckIns,
+      checkedInToday: true,
+      nextDay: claimedDay >= 7 ? 1 : claimedDay + 1,
+      rewards: CHECKIN_REWARDS,
+      message: rewardAmount > 0
+        ? `🎉 เช็กอินวันที่ ${claimedDay}/7 สำเร็จ! รับเครดิตฟรี +฿${rewardAmount} เข้ากระเป๋าแล้ว`
+        : `✓ เช็กอินสะสมวันที่ ${claimedDay}/7 สำเร็จ! กลับมาสะสมต่อพรุ่งนี้นะครับ`
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'เช็กอินไม่สำเร็จ กรุณาลองใหม่' });
+  }
 });
 
 // 🔥 อัปเดตให้รองรับสต็อกของ 499K ด้วย

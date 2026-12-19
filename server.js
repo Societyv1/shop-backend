@@ -68,7 +68,7 @@ app.use(cors({
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
-app.use(express.json());
+app.use(express.json({ limit: '8mb' }));
 
 // 🛡️ ระบบ Rate Limit ฝั่ง Backend (กันบอทยิงล็อกอิน/สมัครสมาชิก/เดาโค้ด/ยิงสลิปรัวๆ โดยลูกค้าไม่ต้องติ๊ก Captcha)
 function createRateLimiter({ windowMs, max, message, keyPrefix }) {
@@ -232,15 +232,25 @@ const announcementSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
-// 📣 Popup โปรโมชันหน้าแรก (เปิด/ปิดและตั้งค่าได้จากหน้าหลังบ้าน)
-const sitePopupSchema = new mongoose.Schema({
-  key: { type: String, unique: true, default: 'main_popup' },
-  enabled: { type: Boolean, default: false },
+// 📣 Popup โปสเตอร์ต้อนรับหน้าแรก (รองรับหลายสไลด์ เปิด/ปิดและจัดการได้จากหน้าหลังบ้าน)
+const sitePopupSlideSchema = new mongoose.Schema({
   title: { type: String, default: '' },
   message: { type: String, default: '' },
   imageUrl: { type: String, default: '' },
   couponCode: { type: String, default: '' },
-  ctaText: { type: String, default: 'ไปหน้าร้านค้า' },
+  ctaText: { type: String, default: 'ดูหมวดหมู่' },
+  ctaTarget: { type: String, default: 'shop' }
+}, { _id: false });
+
+const sitePopupSchema = new mongoose.Schema({
+  key: { type: String, unique: true, default: 'main_popup' },
+  enabled: { type: Boolean, default: false },
+  slides: { type: [sitePopupSlideSchema], default: [] },
+  title: { type: String, default: '' },
+  message: { type: String, default: '' },
+  imageUrl: { type: String, default: '' },
+  couponCode: { type: String, default: '' },
+  ctaText: { type: String, default: 'ดูหมวดหมู่' },
   ctaPage: { type: String, default: 'shop' },
   updatedAt: { type: Date, default: Date.now }
 });
@@ -2206,33 +2216,79 @@ app.post('/api/admin/orders/:id/refund-499k', verifyToken, verifyAdmin, async (r
 app.get('/api/popup', async (req, res) => {
   try {
     const doc = await SitePopup.findOne({ key: 'main_popup' }).lean();
-    res.json(doc || { enabled: false, title: '', message: '', imageUrl: '', couponCode: '', ctaText: 'ไปหน้าร้านค้า', ctaPage: 'shop' });
+    if (!doc) {
+      return res.json({ enabled: false, slides: [] });
+    }
+    let slides = Array.isArray(doc.slides) ? doc.slides : [];
+    if (slides.length === 0 && (doc.title || doc.message || doc.imageUrl)) {
+      slides = [{
+        title: doc.title || '',
+        message: doc.message || '',
+        imageUrl: doc.imageUrl || '',
+        couponCode: doc.couponCode || '',
+        ctaText: doc.ctaText || 'ดูหมวดหมู่',
+        ctaTarget: doc.ctaPage || 'shop'
+      }];
+    }
+    res.json({ ...doc, slides });
   } catch (err) {
-    res.json({ enabled: false });
+    res.json({ enabled: false, slides: [] });
   }
 });
 
 app.post('/api/admin/popup', verifyToken, verifyAdmin, async (req, res) => {
   try {
-    const { enabled, title, message, imageUrl, couponCode, ctaText, ctaPage } = req.body || {};
+    const { enabled, slides, title, message, imageUrl, couponCode, ctaText, ctaPage } = req.body || {};
+    let cleanSlides = [];
+    if (Array.isArray(slides)) {
+      cleanSlides = slides
+        .slice(0, 10)
+        .map((s) => ({
+          title: String(s?.title || '').trim(),
+          message: String(s?.message || '').trim(),
+          imageUrl: String(s?.imageUrl || '').trim(),
+          couponCode: String(s?.couponCode || '').trim().toUpperCase(),
+          ctaText: String(s?.ctaText || 'ดูหมวดหมู่').trim(),
+          ctaTarget: String(s?.ctaTarget || 'shop').trim()
+        }))
+        .filter((s) => s.title || s.message || s.imageUrl);
+    } else if (title || message || imageUrl) {
+      cleanSlides = [{
+        title: String(title || '').trim(),
+        message: String(message || '').trim(),
+        imageUrl: String(imageUrl || '').trim(),
+        couponCode: String(couponCode || '').trim().toUpperCase(),
+        ctaText: String(ctaText || 'ดูหมวดหมู่').trim(),
+        ctaTarget: String(ctaPage || 'shop').trim()
+      }];
+    }
+    const first = cleanSlides[0] || {};
     const updated = await SitePopup.findOneAndUpdate(
       { key: 'main_popup' },
       {
         key: 'main_popup',
         enabled: Boolean(enabled),
-        title: String(title || '').trim(),
-        message: String(message || '').trim(),
-        imageUrl: String(imageUrl || '').trim(),
-        couponCode: String(couponCode || '').trim().toUpperCase(),
-        ctaText: String(ctaText || 'ไปหน้าร้านค้า').trim(),
-        ctaPage: ['shop', 'refill', 'landing'].includes(ctaPage) ? ctaPage : 'shop',
+        slides: cleanSlides,
+        title: first.title || '',
+        message: first.message || '',
+        imageUrl: first.imageUrl || '',
+        couponCode: first.couponCode || '',
+        ctaText: first.ctaText || 'ดูหมวดหมู่',
+        ctaPage: first.ctaTarget || 'shop',
         updatedAt: new Date()
       },
       { upsert: true, new: true }
     );
-    res.json({ success: true, popup: updated, message: updated.enabled ? 'เปิดใช้งาน Popup โปรโมชันแล้ว!' : 'ปิด Popup โปรโมชันเรียบร้อยแล้ว' });
+    res.json({
+      success: true,
+      popup: updated,
+      message: updated.enabled
+        ? `บันทึกและเปิดใช้งานโปสเตอร์ (${cleanSlides.length} สไลด์) แล้ว!`
+        : 'ปิดการแสดงโปสเตอร์ต้อนรับเรียบร้อยแล้ว'
+    });
   } catch (err) {
-    res.status(500).json({ message: 'บันทึกการตั้งค่า Popup ไม่สำเร็จ' });
+    console.error('Admin popup save error:', err);
+    res.status(500).json({ message: 'บันทึกการตั้งค่าโปสเตอร์ไม่สำเร็จ' });
   }
 });
 

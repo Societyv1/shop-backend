@@ -181,6 +181,9 @@ const productSchema = new mongoose.Schema({
   price: Number, 
   badge: String, 
   image: String,
+  imagePosX: { type: Number, default: 50 },
+  imagePosY: { type: Number, default: 50 },
+  imageZoom: { type: Number, default: 1 },
   videoUrl: { type: String, default: '' },
   soldCount: { type: Number, default: 0 },
   is499k: { type: Boolean, default: false }, 
@@ -249,6 +252,9 @@ const sitePopupSlideSchema = new mongoose.Schema({
   title: { type: String, default: '' },
   message: { type: String, default: '' },
   imageUrl: { type: String, default: '' },
+  imagePosX: { type: Number, default: 50 },
+  imagePosY: { type: Number, default: 50 },
+  imageZoom: { type: Number, default: 1 },
   couponCode: { type: String, default: '' },
   ctaText: { type: String, default: 'ดูหมวดหมู่' },
   ctaTarget: { type: String, default: 'shop' }
@@ -261,6 +267,9 @@ const sitePopupSchema = new mongoose.Schema({
   title: { type: String, default: '' },
   message: { type: String, default: '' },
   imageUrl: { type: String, default: '' },
+  imagePosX: { type: Number, default: 50 },
+  imagePosY: { type: Number, default: 50 },
+  imageZoom: { type: Number, default: 1 },
   couponCode: { type: String, default: '' },
   ctaText: { type: String, default: 'ดูหมวดหมู่' },
   ctaPage: { type: String, default: 'shop' },
@@ -909,7 +918,7 @@ const handleUpdateProduct = async (req, res) => {
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
-    const { name, description, category, price, newPrice, badge, image, videoUrl, apiStock, isPinned, denuvo, is499k, xtraxiaVariants } = req.body;
+    const { name, description, category, price, newPrice, badge, image, imagePosX, imagePosY, imageZoom, videoUrl, apiStock, isPinned, denuvo, is499k, xtraxiaVariants } = req.body;
 
     const targetPrice = price !== undefined ? price : newPrice;
     let priceChanged = false;
@@ -949,6 +958,9 @@ const handleUpdateProduct = async (req, res) => {
     if (category !== undefined) product.category = category;
     if (badge !== undefined) product.badge = badge;
     if (image !== undefined) product.image = image;
+    if (imagePosX !== undefined && !isNaN(parseFloat(imagePosX))) product.imagePosX = Math.max(0, Math.min(100, parseFloat(imagePosX)));
+    if (imagePosY !== undefined && !isNaN(parseFloat(imagePosY))) product.imagePosY = Math.max(0, Math.min(100, parseFloat(imagePosY)));
+    if (imageZoom !== undefined && !isNaN(parseFloat(imageZoom))) product.imageZoom = Math.max(1, Math.min(2.5, parseFloat(imageZoom)));
     if (videoUrl !== undefined) product.videoUrl = String(videoUrl || '').trim();
     if (apiStock !== undefined) product.apiStock = parseInt(apiStock) || 0;
     if (isPinned !== undefined) product.isPinned = Boolean(isPinned);
@@ -1013,7 +1025,7 @@ app.post('/api/admin/products/:id/delete', verifyToken, verifyAdmin, handleDelet
 // 📌 เพิ่มสินค้าใหม่เข้าระบบ (Admin)
 const handleCreateProduct = async (req, res) => {
   try {
-    const { name, description, category, price, badge, image, videoUrl, isPinned, is499k, apiProductId, apiStock, denuvo } = req.body;
+    const { name, description, category, price, badge, image, imagePosX, imagePosY, imageZoom, videoUrl, isPinned, is499k, apiProductId, apiStock, denuvo } = req.body;
     if (!name || price === undefined || isNaN(parseFloat(price)) || parseFloat(price) < 0) {
       return res.status(400).json({ message: 'กรุณากรอกชื่อสินค้าและราคาที่ถูกต้อง (ต้องเป็นตัวเลขและไม่ต่ำกว่า 0)' });
     }
@@ -1025,6 +1037,9 @@ const handleCreateProduct = async (req, res) => {
       price: parseFloat(price),
       badge: badge || '',
       image: image || '/images/5.jpg',
+      imagePosX: imagePosX !== undefined && !isNaN(parseFloat(imagePosX)) ? Math.max(0, Math.min(100, parseFloat(imagePosX))) : 50,
+      imagePosY: imagePosY !== undefined && !isNaN(parseFloat(imagePosY)) ? Math.max(0, Math.min(100, parseFloat(imagePosY))) : 50,
+      imageZoom: imageZoom !== undefined && !isNaN(parseFloat(imageZoom)) ? Math.max(1, Math.min(2.5, parseFloat(imageZoom))) : 1,
       videoUrl: String(videoUrl || '').trim(),
       isPinned: Boolean(isPinned),
       is499k: Boolean(is499k),
@@ -2716,6 +2731,9 @@ app.post('/api/admin/popup', verifyToken, verifyAdmin, async (req, res) => {
           title: String(s?.title || '').trim(),
           message: String(s?.message || '').trim(),
           imageUrl: String(s?.imageUrl || '').trim(),
+          imagePosX: s?.imagePosX !== undefined && !isNaN(parseFloat(s.imagePosX)) ? Math.max(0, Math.min(100, parseFloat(s.imagePosX))) : 50,
+          imagePosY: s?.imagePosY !== undefined && !isNaN(parseFloat(s.imagePosY)) ? Math.max(0, Math.min(100, parseFloat(s.imagePosY))) : 50,
+          imageZoom: s?.imageZoom !== undefined && !isNaN(parseFloat(s.imageZoom)) ? Math.max(1, Math.min(2.5, parseFloat(s.imageZoom))) : 1,
           couponCode: String(s?.couponCode || '').trim().toUpperCase(),
           ctaText: String(s?.ctaText || 'ดูหมวดหมู่').trim(),
           ctaTarget: String(s?.ctaTarget || 'shop').trim()

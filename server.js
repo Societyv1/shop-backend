@@ -3345,7 +3345,10 @@ async function runSyncXtraxia() {
     let retailMatchedCount = 0;
 
     for (const p of remoteProducts) {
-      const rawVariants = Array.isArray(p.variants) ? p.variants : [];
+      const rawVariants = (Array.isArray(p.variants) ? p.variants : []).filter(v => {
+        const lbl = String(v?.label || '').replace(/\s+/g, '').toLowerCase();
+        return !lbl.includes('50เครื่อง') && !lbl.includes('เอาไว้แจก');
+      });
       if (rawVariants.length === 0) continue;
 
       const storeMatch = findMatchingStoreProduct(p.name, storeRetailList);

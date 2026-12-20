@@ -3247,6 +3247,95 @@ function normalizeXtraxiaVarKey(label, durationMinutes) {
   return l.replace(/\s+/g, '');
 }
 
+function resolveXtraxiaRscText(html, rawVal) {
+  if (!rawVal || typeof rawVal !== 'string') return '';
+  const ref = rawVal.match(/^\$([0-9a-zA-Z]+)$/);
+  if (!ref) return rawVal;
+  const id = ref[1];
+  const re = new RegExp(`${id}:T([0-9a-fA-F]+),`);
+  const m = html.match(re);
+  if (!m) return '';
+  const byteLen = parseInt(m[1], 16);
+  const start = m.index + m[0].length;
+  let raw = '';
+  for (let i = start; i < html.length && i < start + byteLen * 3 + 200; i++) {
+    const ch = html[i];
+    if (ch === '\\') {
+      const next = html[i + 1] || '';
+      if (next === 'n') { raw += '\n'; i++; }
+      else if (next === 'r') { raw += '\r'; i++; }
+      else if (next === 't') { raw += ' '; i++; }
+      else if (next === '"') { raw += '"'; i++; }
+      else if (next === '\\') { raw += '\\'; i++; }
+      else if (next === 'u') {
+        const hex = html.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          raw += String.fromCharCode(parseInt(hex, 16));
+          i += 5;
+        } else {
+          raw += ch;
+        }
+      } else {
+        raw += next;
+        i++;
+      }
+    } else if (ch === '"') {
+      break;
+    } else {
+      raw += ch;
+    }
+    if (Buffer.byteLength(raw, 'utf8') >= byteLen) break;
+  }
+  return raw;
+}
+
+function cleanXtraxiaDescription(raw) {
+  if (!raw) return '';
+  let s = String(raw);
+  s = s.replace(/\r\n/g, '\n').replace(/\\n/g, '\n').replace(/\\u0026/g, '&');
+  s = s.replace(/\{[^}\n]{1,16}\}/g, '');
+  s = s.replace(/:[a-zA-Z0-9_]{2,40}:/g, '');
+  s = s.replace(/\*\*/g, '');
+  s = s.replace(/^\s*#+\s*\|?\s*/gm, '');
+  s = s.replace(/^\s*\|+\s*/gm, '');
+  s = s.replace(/^\s*>\s*/gm, '• ');
+  s = s.replace(/^\s*[•ㆍ·▪▸►\-*]\s*/gm, '• ');
+  s = s
+    .split('\n')
+    .map(line => line.replace(/[ \t]{2,}/g, ' ').trim())
+    .filter(line => line.length > 0 && line !== '•' && line !== '|')
+    .join('\n');
+  s = s.replace(/xtraxiastore\.com/gi, 'societyxshop.in.th');
+  return s.trim();
+}
+
+function extractXtraxiaDescriptionFromHtml(pHtml) {
+  const key = '\\"description\\":\\"';
+  const idx = pHtml.indexOf(key);
+  if (idx === -1) return '';
+  const start = idx + key.length;
+  let raw = '';
+  for (let i = start; i < pHtml.length && i < start + 12000; i++) {
+    if (pHtml[i] === '\\' && pHtml[i + 1] === '"') break;
+    if (pHtml[i] === '\\' && pHtml[i + 1] === '\\' && pHtml[i + 2] === '"') {
+      raw += '\\"';
+      i += 2;
+      continue;
+    }
+    raw += pHtml[i];
+  }
+  let decoded = raw
+    .replace(/\\\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\\\t/g, ' ')
+    .replace(/\\u0026/g, '&')
+    .replace(/\\\\/g, '\\');
+  if (/^\$[0-9a-zA-Z]+$/.test(decoded.trim())) {
+    decoded = resolveXtraxiaRscText(pHtml, decoded.trim());
+  }
+  return cleanXtraxiaDescription(decoded);
+}
+
 async function fetchXtraxiaStoreRetailPrices() {
   const storeProducts = [];
   try {
@@ -3267,9 +3356,11 @@ async function fetchXtraxiaStoreRetailPrices() {
           const vm = pHtml.match(/\\"variants\\":(\[.*?\])/);
           if (!rawTitle || !vm) return null;
           const parsedVars = JSON.parse(vm[1].replace(/\\"/g, '"'));
+          const description = extractXtraxiaDescriptionFromHtml(pHtml);
           return {
             rawTitle,
             normTitle: normalizeXtraxiaName(rawTitle),
+            description,
             variants: parsedVars.map(v => ({
               name: String(v.name || ''),
               key: normalizeXtraxiaVarKey(v.name, null),
@@ -3430,7 +3521,9 @@ async function runSyncXtraxia() {
           existingProduct.price = Math.min(...mergedPool.map(v => Number(v.price) || 0));
         }
         existingProduct.name = p.name || existingProduct.name;
-        if (p.description) existingProduct.description = p.description;
+        const syncedStoreDesc = storeMatch && storeMatch.description ? storeMatch.description : '';
+        if (syncedStoreDesc) existingProduct.description = syncedStoreDesc;
+        else if (p.description) existingProduct.description = p.description;
         existingProduct.category = catName;
         existingProduct.image = p.image || existingProduct.image || '/images/5.jpg';
         existingProduct.badge = p.badge || existingProduct.badge || 'AUTO KEY';
@@ -3444,7 +3537,7 @@ async function runSyncXtraxia() {
       } else {
         const newProduct = new Product({
           name: p.name || 'ไม่มีชื่อสินค้า',
-          description: p.description || 'คีย์ลิขสิทธิ์แท้ ส่งอัตโนมัติทันที 24 ชม.',
+          description: (storeMatch && storeMatch.description) || p.description || 'คีย์ลิขสิทธิ์แท้ ส่งอัตโนมัติทันที 24 ชม.',
           category: catName,
           price: lowestSellPrice,
           badge: p.badge || 'AUTO KEY',

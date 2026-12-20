@@ -862,8 +862,25 @@ const handleUpdateProductPrice = async (req, res) => {
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
     const oldPrice = product.price;
-    product.price = parseFloat(rawPrice);
-    product.isCustomPrice = true; // ล็อคราคาไว้ ไม่ให้ sync-499k เขียนทับอัตโนมัติ
+    const newNumPrice = parseFloat(rawPrice);
+    product.price = newNumPrice;
+    product.isCustomPrice = true; // ล็อคราคาไว้ ไม่ให้ sync เขียนทับอัตโนมัติ
+
+    if (product.isXtraxia && Array.isArray(product.xtraxiaVariants) && product.xtraxiaVariants.length > 0) {
+      const targetVarId = req.body.variantId ? String(req.body.variantId) : null;
+      const targetVar = targetVarId
+        ? product.xtraxiaVariants.find(v => String(v.id) === targetVarId)
+        : (product.xtraxiaVariants.find(v => v.available !== false) || product.xtraxiaVariants[0]);
+      if (targetVar) {
+        targetVar.price = newNumPrice;
+      }
+      const activeVars = product.xtraxiaVariants.filter(v => v.available !== false);
+      const pool = activeVars.length > 0 ? activeVars : product.xtraxiaVariants;
+      if (pool.length > 0) {
+        product.price = Math.min(...pool.map(v => Number(v.price) || 0));
+      }
+    }
+
     await product.save();
 
     sendDiscordAlert("🏷️ มีการเปลี่ยนราคาสินค้า!", `**สินค้า:** ${product.name}\n**ราคาเดิม:** ฿${oldPrice}\n**ราคาใหม่:** ฿${product.price}`, 3447003);
@@ -892,19 +909,39 @@ const handleUpdateProduct = async (req, res) => {
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
-    const { name, description, category, price, newPrice, badge, image, videoUrl, apiStock, isPinned, denuvo, is499k } = req.body;
+    const { name, description, category, price, newPrice, badge, image, videoUrl, apiStock, isPinned, denuvo, is499k, xtraxiaVariants } = req.body;
 
     const targetPrice = price !== undefined ? price : newPrice;
     let priceChanged = false;
     let oldPrice = product.price;
 
-    if (targetPrice !== undefined) {
+    if (product.isXtraxia && Array.isArray(xtraxiaVariants) && xtraxiaVariants.length > 0 && Array.isArray(product.xtraxiaVariants)) {
+      const priceMap = new Map(xtraxiaVariants.map(v => [String(v.id), parseFloat(v.price)]));
+      for (const v of product.xtraxiaVariants) {
+        const updatedP = priceMap.get(String(v.id));
+        if (updatedP !== undefined && !isNaN(updatedP) && updatedP >= 0) {
+          if (Number(v.price) !== updatedP) priceChanged = true;
+          v.price = updatedP;
+        }
+      }
+      const activeVars = product.xtraxiaVariants.filter(v => v.available !== false);
+      const pool = activeVars.length > 0 ? activeVars : product.xtraxiaVariants;
+      if (pool.length > 0) {
+        product.price = Math.min(...pool.map(v => Number(v.price) || 0));
+      }
+      product.isCustomPrice = true;
+    } else if (targetPrice !== undefined) {
       if (isNaN(parseFloat(targetPrice)) || parseFloat(targetPrice) < 0) {
         return res.status(400).json({ message: 'กรุณากรอกราคาที่ถูกต้อง (ต้องเป็นตัวเลขและไม่ต่ำกว่า 0)' });
       }
-      product.price = parseFloat(targetPrice);
+      const parsedTarget = parseFloat(targetPrice);
+      product.price = parsedTarget;
       product.isCustomPrice = true;
       priceChanged = true;
+      if (product.isXtraxia && Array.isArray(product.xtraxiaVariants) && product.xtraxiaVariants.length > 0) {
+        const firstActive = product.xtraxiaVariants.find(v => v.available !== false) || product.xtraxiaVariants[0];
+        if (firstActive) firstActive.price = parsedTarget;
+      }
     }
 
     if (name !== undefined) product.name = name.trim();
@@ -3203,8 +3240,24 @@ async function runSyncXtraxia() {
       const existingProduct = await Product.findOne({ xtraxiaProductId: String(p.id) });
 
       if (existingProduct) {
+        const existingVarMap = new Map(
+          (Array.isArray(existingProduct.xtraxiaVariants) ? existingProduct.xtraxiaVariants : [])
+            .map(v => [String(v.id), v])
+        );
+        const mergedVariants = mappedVariants.map(v => {
+          const prev = existingVarMap.get(String(v.id));
+          if (existingProduct.isCustomPrice && prev && Number.isFinite(Number(prev.price))) {
+            return { ...v, price: Number(prev.price) };
+          }
+          return v;
+        });
+
+        const mergedActive = mergedVariants.filter(v => v.available !== false);
+        const mergedPool = mergedActive.length > 0 ? mergedActive : mergedVariants;
         if (!existingProduct.isCustomPrice) {
           existingProduct.price = lowestSellPrice;
+        } else if (mergedPool.length > 0) {
+          existingProduct.price = Math.min(...mergedPool.map(v => Number(v.price) || 0));
         }
         existingProduct.name = p.name || existingProduct.name;
         if (p.description) existingProduct.description = p.description;
@@ -3213,7 +3266,7 @@ async function runSyncXtraxia() {
         existingProduct.badge = p.badge || existingProduct.badge || 'AUTO KEY';
         existingProduct.isXtraxia = true;
         existingProduct.xtraxiaAvailable = p.available !== false;
-        existingProduct.xtraxiaVariants = mappedVariants;
+        existingProduct.xtraxiaVariants = mergedVariants;
         existingProduct.costPrice = lowestCostPrice;
         existingProduct.apiStock = numericApiStock;
         await existingProduct.save();

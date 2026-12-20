@@ -3265,6 +3265,40 @@ function findMatchingStoreProduct(apiProdName, storeProducts) {
   return found || null;
 }
 
+const XTRAXIA_PRICE_OVERRIDES = {
+  'valo full': {
+    m_1440: 89,   // 1 วัน
+    m_4320: 159,  // 3 วัน
+    m_10080: 249, // 7 วัน
+    m_21600: 349, // 15 วัน
+    m_43200: 549, // 30 วัน
+    lifetime: 999 // LIFETIME
+  },
+  'valorant full': {
+    m_1440: 89,
+    m_4320: 159,
+    m_10080: 249,
+    m_21600: 349,
+    m_43200: 549,
+    lifetime: 999
+  },
+  'valo plus': {
+    m_1440: 49,   // 1 วัน
+    m_4320: 99,   // 3 วัน
+    m_10080: 159, // 7 วัน
+    m_43200: 499, // 30 วัน
+    lifetime: 999 // LIFETIME
+  }
+};
+
+function getXtraxiaPriceOverride(apiProdName, vKey) {
+  const norm = normalizeXtraxiaName(apiProdName);
+  const table = XTRAXIA_PRICE_OVERRIDES[norm];
+  if (!table) return null;
+  const val = table[vKey];
+  return Number.isFinite(val) ? val : null;
+}
+
 let isSyncingXtraxia = false;
 
 async function runSyncXtraxia() {
@@ -3302,9 +3336,12 @@ async function runSyncXtraxia() {
       const mappedVariants = rawVariants
         .map(v => {
           const cost = Number(v.price) || 0;
+          const vKey = normalizeXtraxiaVarKey(v.label, v.duration_minutes);
           let sellPrice = calcXtraxiaSellPrice(cost);
-          if (storeMatch && Array.isArray(storeMatch.variants)) {
-            const vKey = normalizeXtraxiaVarKey(v.label, v.duration_minutes);
+          const overridePrice = getXtraxiaPriceOverride(p.name, vKey);
+          if (overridePrice !== null && overridePrice >= cost) {
+            sellPrice = overridePrice;
+          } else if (storeMatch && Array.isArray(storeMatch.variants)) {
             const matchedVar = storeMatch.variants.find(sv => sv.key === vKey) ||
               storeMatch.variants.find(sv => sv.name.toLowerCase().trim() === String(v.label || '').toLowerCase().trim());
             if (matchedVar && Number.isFinite(matchedVar.price) && matchedVar.price >= cost) {

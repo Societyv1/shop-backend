@@ -186,10 +186,22 @@ const productSchema = new mongoose.Schema({
   is499k: { type: Boolean, default: false }, 
   apiProductId: { type: String, default: null }, 
   apiStock: { type: Number, default: 0 },
+  isXtraxia: { type: Boolean, default: false },
+  xtraxiaProductId: { type: String, default: null },
+  xtraxiaAvailable: { type: Boolean, default: true },
+  xtraxiaVariants: [{
+    id: { type: String, required: true },
+    label: { type: String, default: '' },
+    durationMinutes: { type: Number, default: null },
+    costPrice: { type: Number, default: 0 },
+    price: { type: Number, default: 0 },
+    stock: { type: Number, default: null },
+    available: { type: Boolean, default: true }
+  }],
   costPrice: { type: Number, default: null },
   denuvo: { type: Boolean, default: false },
   isPinned: { type: Boolean, default: false }, // สำหรับปักหมุดเกมฮิต
-  isCustomPrice: { type: Boolean, default: false } // ป้องกัน sync-499k เขียนทับราคาที่แอดมินปรับเอง
+  isCustomPrice: { type: Boolean, default: false } // ป้องกัน sync เขียนทับราคาที่แอดมินปรับเอง
 });
 
 const refillSchema = new mongoose.Schema({
@@ -261,13 +273,18 @@ const orderSchema = new mongoose.Schema({
   productId: { type: mongoose.Schema.Types.ObjectId, default: null },
   apiProductId: { type: String, default: null },
   is499k: { type: Boolean, default: false },
+  isXtraxia: { type: Boolean, default: false },
+  xtraxiaVariantId: { type: String, default: null },
+  xtraxiaVariantLabel: { type: String, default: null },
+  xtraxiaRef: { type: String, default: null },
+  xtraxiaOrderStatus: { type: String, default: null },
   costPrice: { type: Number, default: null },
   durationDays: { type: Number, default: null },
   requestedStartAt: { type: Date, default: null },
   requestedAccountId: { type: String, default: null },
   productName: String, price: Number, licenseKey: { type: String, default: null },
   apiOrderNo: { type: String, default: null },
-  status: { type: String, enum: ['pending', 'pending_499k', 'completed', 'refunded'], default: 'pending' },
+  status: { type: String, enum: ['pending', 'pending_499k', 'pending_xtraxia', 'completed', 'refunded'], default: 'pending' },
   ticketClaimed: { type: Boolean, default: false },
   claimedAt: { type: Date, default: null },
   claimedByDiscordId: { type: String, default: null },
@@ -772,7 +789,16 @@ app.post('/api/checkin/claim', verifyToken, async (req, res) => {
   }
 });
 
-// 🔥 อัปเดตให้รองรับสต็อกของ 499K ด้วย
+// 🔥 อัปเดตให้รองรับสต็อกของ 499K และ XTRAXIA ด้วย
+function computeXtraxiaProductStock(p) {
+  if (!p || p.xtraxiaAvailable === false) return 0;
+  const variants = Array.isArray(p.xtraxiaVariants) ? p.xtraxiaVariants : [];
+  const activeVariants = variants.filter(v => v && v.available !== false);
+  if (activeVariants.length === 0) return 0;
+  if (activeVariants.some(v => v.stock === null || v.stock === undefined)) return 'unlimited';
+  return activeVariants.reduce((sum, v) => sum + Math.max(0, parseInt(v.stock, 10) || 0), 0);
+}
+
 app.get('/api/products', async (req, res) => {
   try {
     const products = await Product.find().lean(); 
@@ -785,6 +811,9 @@ app.get('/api/products', async (req, res) => {
       }
       if (p.is499k) {
         return { ...p, stock: p.apiStock }; // แสดงสต็อกตรงๆ จาก 499K
+      }
+      if (p.isXtraxia) {
+        return { ...p, stock: computeXtraxiaProductStock(p) }; // แสดงสต็อกรวมจาก XTRAXIA
       }
       return { ...p, stock: 'unlimited' };
     });
@@ -808,6 +837,8 @@ app.get('/api/products/:id', async (req, res) => {
       product.stock = stockCount;
     } else if (product.is499k) {
       product.stock = product.apiStock;
+    } else if (product.isXtraxia) {
+      product.stock = computeXtraxiaProductStock(product);
     } else {
       product.stock = 'unlimited';
     }
@@ -1497,10 +1528,10 @@ app.get('/api/reviews', async (req, res) => {
   }
 });
 
-// 🎟️ ตรวจสอบสิทธิ์การใช้โค้ดส่วนลด (ห้ามใช้กับ Steam Offline / Steam ไอดีเช่า)
+// 🎟️ ตรวจสอบสิทธิ์การใช้โค้ดส่วนลด (ห้ามใช้กับ Steam Offline / Steam ไอดีเช่า / สินค้า API)
 function isDiscountExcludedProduct(product) {
   if (!product) return true;
-  if (product.is499k) return true;
+  if (product.is499k || product.isXtraxia) return true;
   const badge = String(product.badge || '').toUpperCase();
   const cat = String(product.category || '').toUpperCase();
   if (badge === 'ไอดีเช่า' || badge.includes('STEAM') || cat.includes('STEAM')) return true;
@@ -1795,7 +1826,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     const user = await User.findById(req.userId);
     if (!user) return res.status(404).json({ message: 'ไม่พบผู้ใช้งาน' });
 
-    const { productId, productName, durationDays, startAt, accountId, couponCode } = req.body;
+    const { productId, productName, durationDays, startAt, accountId, couponCode, variantId } = req.body;
 
     let product = null;
     if (productId) product = await Product.findById(productId);
@@ -1809,6 +1840,35 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     const parsedDurationDays = durationDays ? parseInt(durationDays, 10) : null;
     let chosenRentalStart = null;
     let chosenAccountId = accountId !== undefined && accountId !== null && accountId !== '' ? accountId : null;
+    let chosenXtraxiaVariant = null;
+
+    if (product.isXtraxia) {
+      if (product.xtraxiaAvailable === false) {
+        return res.status(400).json({ message: 'สินค้านี้ปิดขายชั่วคราว' });
+      }
+      const variants = Array.isArray(product.xtraxiaVariants) ? product.xtraxiaVariants : [];
+      if (variantId) {
+        chosenXtraxiaVariant = variants.find(v => String(v.id) === String(variantId));
+      } else {
+        const availVariants = variants.filter(v => v.available !== false && (v.stock === null || v.stock === undefined || v.stock > 0));
+        if (availVariants.length === 1) {
+          chosenXtraxiaVariant = availVariants[0];
+        } else if (variants.length === 1) {
+          chosenXtraxiaVariant = variants[0];
+        }
+      }
+      if (!chosenXtraxiaVariant) {
+        return res.status(400).json({ message: 'กรุณาเลือกแพ็กเกจสินค้าก่อนสั่งซื้อ' });
+      }
+      if (chosenXtraxiaVariant.available === false) {
+        return res.status(400).json({ message: 'แพ็กเกจที่เลือกปิดขายชั่วคราว' });
+      }
+      if (chosenXtraxiaVariant.stock !== null && chosenXtraxiaVariant.stock !== undefined && chosenXtraxiaVariant.stock <= 0) {
+        return res.status(400).json({ message: 'แพ็กเกจที่เลือกหมดสต็อกชั่วคราว' });
+      }
+      finalPrice = Number(chosenXtraxiaVariant.price);
+      orderCostPrice = Number(chosenXtraxiaVariant.costPrice);
+    }
 
     if (product.is499k && parsedDurationDays) {
       if (!Number.isFinite(parsedDurationDays) || parsedDurationDays <= 0) {
@@ -1869,7 +1929,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     }
 
     let appliedCoupon = null;
-    if (couponCode && !product.is499k && !parsedDurationDays) {
+    if (couponCode && !product.is499k && !product.isXtraxia && !parsedDurationDays) {
       const couponEval = await evaluateDiscountCoupon(couponCode, product, req.userId);
       if (!couponEval.valid) {
         return res.status(400).json({ message: couponEval.message });
@@ -1886,11 +1946,15 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
     }
 
-    const safeProductName = product.name;
+    const safeProductName = (product.isXtraxia && chosenXtraxiaVariant && chosenXtraxiaVariant.label)
+      ? `${product.name} (${chosenXtraxiaVariant.label})`
+      : product.name;
     let assignedKey = null;
     let apiOrderNo = null; 
     let orderStartAt = null;
     let orderExpiresAt = null;
+    let xtraxiaRefUsed = null;
+    let xtraxiaStatusUsed = null;
 
    if (product.is499k) {
       const refUUID = crypto.randomUUID();
@@ -1987,6 +2051,143 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       
       product.apiStock = Math.max(0, product.apiStock - 1);
     }
+
+    else if (product.isXtraxia && chosenXtraxiaVariant) {
+      const xRef = `socx-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const apiRes = await callXtraxiaApi('/orders', {
+        variant_id: chosenXtraxiaVariant.id,
+        quantity: 1,
+        ref: xRef
+      });
+
+      if (!apiRes.ok) {
+        if (apiRes.error?.code === 'INSUFFICIENT_BALANCE') {
+          const updatedUserPending = await User.findOneAndUpdate(
+            { _id: req.userId, balance: { $gte: finalPrice } },
+            { $inc: { balance: -finalPrice } },
+            { new: true }
+          );
+          if (!updatedUserPending) {
+            return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
+          }
+
+          const pendingCode = 'SOC-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+          const topupNeeded = Number.isFinite(orderCostPrice) ? orderCostPrice : Math.max(0, finalPrice - 15);
+          const expectedProfit = Math.max(0, finalPrice - topupNeeded);
+
+          const pendingOrder = new Order({
+            userId: updatedUserPending._id,
+            orderCode: pendingCode,
+            productId: product._id,
+            apiProductId: product.xtraxiaProductId,
+            isXtraxia: true,
+            xtraxiaVariantId: chosenXtraxiaVariant.id,
+            xtraxiaVariantLabel: chosenXtraxiaVariant.label,
+            xtraxiaRef: null,
+            xtraxiaOrderStatus: 'insufficient_balance',
+            costPrice: topupNeeded,
+            productName: safeProductName,
+            price: finalPrice,
+            licenseKey: null,
+            apiOrderNo: null,
+            status: 'pending_xtraxia'
+          });
+          await pendingOrder.save();
+
+          sendDiscordAlert(
+            "🔔 มีออเดอร์ XTRAXIA รอเติมเงินจัดส่ง!",
+            `**รหัสคำสั่งซื้อ:** \`#${pendingCode}\`\n**ลูกค้า:** ${updatedUserPending.username}#${updatedUserPending.tag || '0000'}\n**สินค้า:** ${safeProductName}\n` +
+            `────────────────────\n` +
+            `💵 **ลูกค้าจ่ายแล้ว:** \`฿${finalPrice.toFixed(2)}\`\n` +
+            `🏦 **ยอดที่ต้องเติมเข้า XTRAXIA:** **\`฿${topupNeeded.toFixed(2)}\`**\n` +
+            `💰 **กำไรสุทธิของคุณ:** \`+฿${expectedProfit.toFixed(2)}\`\n` +
+            `────────────────────\n` +
+            `📌 **ขั้นตอนทำรายการ:**\n1. เติมเงินเข้าเว็บ XTRAXIA RESELLER จำนวน **฿${topupNeeded.toFixed(2)}**\n2. เข้าหน้า **👑 จัดการหลังบ้าน → ⏳ คิวรอส่ง API**\n3. กดปุ่ม **🚀 ส่งของ XTRAXIA อัตโนมัติ** ระบบจะส่งคีย์ให้ลูกค้าทันที!`,
+            16753920
+          );
+
+          return res.json({
+            message: 'ชำระเงินสำเร็จ! แอดมินกำลังจัดเตรียมคีย์ให้คุณ (ตรวจสอบได้ที่หน้าประวัติคำสั่งซื้อ)',
+            orderId: pendingOrder._id,
+            orderCode: pendingOrder.orderCode,
+            pendingXtraxia: true,
+            pending499k: true,
+            newBalance: updatedUserPending.balance
+          });
+        }
+        return res.status(400).json({ message: `❌ XTRAXIA: ${apiRes.error?.message || 'สั่งซื้อล้มเหลว'}` });
+      }
+
+      const xOrder = apiRes.data?.order;
+      if (!xOrder) {
+        return res.status(500).json({ message: '❌ XTRAXIA: รูปแบบข้อมูลคำสั่งซื้อไม่ถูกต้อง' });
+      }
+      if (xOrder.status === 'failed') {
+        return res.status(400).json({ message: `❌ XTRAXIA: ${xOrder.message || 'สั่งซื้อไม่สำเร็จ'}` });
+      }
+
+      apiOrderNo = xOrder.id || null;
+      xtraxiaRefUsed = xOrder.ref || xRef;
+      xtraxiaStatusUsed = xOrder.status || 'completed';
+
+      if (xOrder.status === 'pending' || xOrder.status === 'review') {
+        const updatedUserPending = await User.findOneAndUpdate(
+          { _id: req.userId, balance: { $gte: finalPrice } },
+          { $inc: { balance: -finalPrice } },
+          { new: true }
+        );
+        if (!updatedUserPending) {
+          return res.status(400).json({ message: 'ยอดเงินไม่พอ กรุณาเติมเงิน' });
+        }
+
+        const pendingCode = 'SOC-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        const pendingOrder = new Order({
+          userId: updatedUserPending._id,
+          orderCode: pendingCode,
+          productId: product._id,
+          apiProductId: product.xtraxiaProductId,
+          isXtraxia: true,
+          xtraxiaVariantId: chosenXtraxiaVariant.id,
+          xtraxiaVariantLabel: chosenXtraxiaVariant.label,
+          xtraxiaRef: xtraxiaRefUsed,
+          xtraxiaOrderStatus: xOrder.status,
+          costPrice: orderCostPrice,
+          productName: safeProductName,
+          price: finalPrice,
+          licenseKey: null,
+          apiOrderNo: apiOrderNo,
+          status: 'pending_xtraxia'
+        });
+        await pendingOrder.save();
+
+        sendDiscordAlert(
+          "⏳ ออเดอร์ XTRAXIA กำลังเตรียมของ (pending/review)",
+          `**รหัสคำสั่งซื้อ:** \`#${pendingCode}\`\n**Ref:** \`${xtraxiaRefUsed}\`\n**สถานะ XTRAXIA:** \`${xOrder.status}\`\n**ลูกค้า:** ${updatedUserPending.username}#${updatedUserPending.tag || '0000'}\n**สินค้า:** ${safeProductName}\n**ราคา:** ฿${finalPrice.toFixed(2)}`,
+          16753920
+        );
+
+        return res.json({
+          message: 'ชำระเงินสำเร็จ! ผู้ขายกำลังจัดเตรียมคีย์ให้คุณ (สามารถกดเช็กสถานะได้ที่หน้าประวัติคำสั่งซื้อ)',
+          orderId: pendingOrder._id,
+          orderCode: pendingOrder.orderCode,
+          pendingXtraxia: true,
+          pending499k: true,
+          newBalance: updatedUserPending.balance
+        });
+      }
+
+      if (Array.isArray(xOrder.keys) && xOrder.keys.length > 0) {
+        assignedKey = xOrder.keys.join('\n');
+      } else {
+        assignedKey = xOrder.message || 'กำลังจัดเตรียมคีย์ (ติดต่อแอดมินหากไม่ขึ้น)';
+      }
+
+      if (chosenXtraxiaVariant.stock !== null && chosenXtraxiaVariant.stock !== undefined) {
+        chosenXtraxiaVariant.stock = Math.max(0, chosenXtraxiaVariant.stock - 1);
+      }
+      const nextStock = computeXtraxiaProductStock(product);
+      product.apiStock = nextStock === 'unlimited' ? 999 : nextStock;
+    }
     
     else if (safeProductName.toUpperCase().includes('CMD')) {
       const keyRecord = await Key.findOneAndUpdate({ productName: safeProductName, isUsed: false }, { isUsed: true, usedBy: user.username }, { new: true });
@@ -2009,6 +2210,15 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     const order = new Order({ 
       userId: updatedUser._id, 
       orderCode: newOrderCode,
+      productId: product._id,
+      apiProductId: product.isXtraxia ? product.xtraxiaProductId : (product.apiProductId || null),
+      is499k: Boolean(product.is499k),
+      isXtraxia: Boolean(product.isXtraxia),
+      xtraxiaVariantId: chosenXtraxiaVariant ? chosenXtraxiaVariant.id : null,
+      xtraxiaVariantLabel: chosenXtraxiaVariant ? chosenXtraxiaVariant.label : null,
+      xtraxiaRef: xtraxiaRefUsed,
+      xtraxiaOrderStatus: xtraxiaStatusUsed,
+      costPrice: orderCostPrice,
       productName: safeProductName, 
       price: finalPrice, 
       licenseKey: assignedKey, 
@@ -2056,11 +2266,11 @@ app.post('/api/orders', verifyToken, async (req, res) => {
 });
 
 // ==========================================
-// ⏳ ระบบคิวออเดอร์รอส่ง 499K (กรณีเงินทุนใน 499K ยังไม่พอ -> เติมแล้วกดส่ง 1 คลิก)
+// ⏳ ระบบคิวออเดอร์รอส่ง API (499K + XTRAXIA กรณีเงินทุนยังไม่พอ หรือรอผู้ขายเตรียมของ -> กดส่ง 1 คลิก)
 // ==========================================
 app.get('/api/admin/pending-499k', verifyToken, verifyAdmin, async (req, res) => {
   try {
-    const pendingOrders = await Order.find({ status: 'pending_499k' }).sort({ createdAt: -1 }).lean();
+    const pendingOrders = await Order.find({ status: { $in: ['pending_499k', 'pending_xtraxia'] } }).sort({ createdAt: -1 }).lean();
     const userIds = [...new Set(pendingOrders.map(o => String(o.userId)))];
     const users = await User.find({ _id: { $in: userIds } }).select('username tag email').lean();
     const userMap = new Map(users.map(u => [String(u._id), u]));
@@ -2071,6 +2281,7 @@ app.get('/api/admin/pending-499k', verifyToken, verifyAdmin, async (req, res) =>
       const cost = Number.isFinite(Number(o.costPrice)) && o.costPrice !== null ? Number(o.costPrice) : Math.max(0, paid - 15);
       return {
         ...o,
+        provider: o.isXtraxia || o.status === 'pending_xtraxia' ? 'XTRAXIA' : '499K',
         buyerUsername: u ? u.username : 'Unknown',
         buyerTag: u ? u.tag : '',
         buyerEmail: u ? u.email : '',
@@ -2081,7 +2292,7 @@ app.get('/api/admin/pending-499k', verifyToken, verifyAdmin, async (req, res) =>
 
     res.json(enriched);
   } catch (err) {
-    res.status(500).json({ message: 'ดึงรายการคิวรอส่ง 499K ไม่สำเร็จ' });
+    res.status(500).json({ message: 'ดึงรายการคิวรอส่ง API ไม่สำเร็จ' });
   }
 });
 
@@ -2207,6 +2418,220 @@ app.post('/api/admin/orders/:id/refund-499k', verifyToken, verifyAdmin, async (r
     res.json({ success: true, message: `✓ ยกเลิกและคืนเงิน ฿${Number(order.price || 0).toFixed(2)} เข้ากระเป๋าลูกค้าเรียบร้อยแล้ว` });
   } catch (err) {
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการคืนเงิน' });
+  }
+});
+
+// ==========================================
+// 🔑 ระบบจัดการออเดอร์ XTRAXIA (Fulfill / Refund / เช็กสถานะ / รีเซ็ต HWID)
+// ==========================================
+app.post('/api/admin/orders/:id/fulfill-xtraxia', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const crypto = require('crypto');
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'ไม่พบคำสั่งซื้อนี้' });
+    if (order.status !== 'pending_xtraxia') {
+      return res.status(400).json({ message: 'คำสั่งซื้อนี้ถูกดำเนินการไปแล้ว' });
+    }
+
+    let apiRes;
+    let xRef = order.xtraxiaRef;
+
+    // ถ้ามี xtraxiaRef อยู่แล้ว (กรณี pending/review จากผู้ขาย) ให้เช็กสถานะ ห้ามสั่งซ้ำ!
+    if (xRef) {
+      apiRes = await callXtraxiaApi('/orders/' + encodeURIComponent(xRef));
+    } else {
+      if (!order.xtraxiaVariantId) {
+        return res.status(400).json({ message: 'ไม่พบรหัสแพ็กเกจ XTRAXIA ของออเดอร์นี้' });
+      }
+      xRef = `socx-fulfill-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      apiRes = await callXtraxiaApi('/orders', {
+        variant_id: order.xtraxiaVariantId,
+        quantity: 1,
+        ref: xRef
+      });
+    }
+
+    if (!apiRes.ok) {
+      if (apiRes.error?.code === 'INSUFFICIENT_BALANCE') {
+        const need = order.costPrice ? `฿${Number(order.costPrice).toFixed(2)}` : 'ตามต้นทุน';
+        return res.status(400).json({ message: `❌ เงินในเว็บ XTRAXIA ยังไม่พอ (กรุณาเติมเข้า XTRAXIA อย่างน้อย ${need} แล้วกดส่งอีกครั้ง)` });
+      }
+      return res.status(400).json({ message: `❌ XTRAXIA: ${apiRes.error?.message || 'ส่งของไม่สำเร็จ'}` });
+    }
+
+    const xOrder = apiRes.data?.order;
+    if (!xOrder) {
+      return res.status(500).json({ message: '❌ XTRAXIA: รูปแบบข้อมูลคำสั่งซื้อไม่ถูกต้อง' });
+    }
+
+    order.xtraxiaRef = xOrder.ref || xRef;
+    order.apiOrderNo = xOrder.id || order.apiOrderNo;
+    order.xtraxiaOrderStatus = xOrder.status || order.xtraxiaOrderStatus;
+
+    if (xOrder.status === 'pending' || xOrder.status === 'review') {
+      await order.save();
+      return res.json({
+        success: true,
+        pending: true,
+        message: `⏳ XTRAXIA กำลังเตรียมของ (สถานะ: ${xOrder.status}) กดเช็กอีกครั้งในอีก 30-60 วินาที`,
+        order
+      });
+    }
+
+    if (xOrder.status === 'failed') {
+      await order.save();
+      return res.status(400).json({ message: `❌ XTRAXIA แจ้งว่าคำสั่งซื้อล้มเหลว: ${xOrder.message || 'กรุณากดคืนเงินลูกค้า'}` });
+    }
+
+    order.licenseKey = Array.isArray(xOrder.keys) && xOrder.keys.length > 0
+      ? xOrder.keys.join('\n')
+      : (xOrder.message || 'ส่งสำเร็จ (ติดต่อแอดมินหากคีย์ไม่ขึ้น)');
+    order.status = 'completed';
+    order.xtraxiaOrderStatus = 'completed';
+    await order.save();
+
+    const product = order.productId ? await Product.findById(order.productId) : null;
+    if (product) {
+      product.soldCount += 1;
+      const v = (product.xtraxiaVariants || []).find(item => String(item.id) === String(order.xtraxiaVariantId));
+      if (v && v.stock !== null && v.stock !== undefined) {
+        v.stock = Math.max(0, v.stock - 1);
+      }
+      const nextStock = computeXtraxiaProductStock(product);
+      product.apiStock = nextStock === 'unlimited' ? 999 : nextStock;
+      await product.save();
+    }
+
+    const buyer = await User.findById(order.userId).select('username tag').lean();
+    io.emit('orderFulfilled', {
+      userId: String(order.userId),
+      orderId: String(order._id),
+      orderCode: order.orderCode,
+      productName: order.productName
+    });
+
+    sendDiscordAlert(
+      "✅ ส่งคีย์ XTRAXIA ให้ลูกค้าสำเร็จแล้ว!",
+      `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ลูกค้า:** ${buyer ? `${buyer.username}#${buyer.tag || '0000'}` : order.userId}\n**สินค้า:** ${order.productName}\n**คีย์ที่จัดส่ง:** \`${order.licenseKey}\``,
+      65280
+    );
+
+    res.json({ success: true, message: `✓ ส่งคีย์ XTRAXIA ให้ออเดอร์ #${order.orderCode} สำเร็จแล้ว!`, order });
+  } catch (err) {
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการส่งของ XTRAXIA: ' + err.message });
+  }
+});
+
+app.post('/api/admin/orders/:id/refund-xtraxia', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'ไม่พบคำสั่งซื้อนี้' });
+    if (order.status !== 'pending_xtraxia') {
+      return res.status(400).json({ message: 'คำสั่งซื้อนี้ไม่ได้อยู่ในสถานะรอส่ง XTRAXIA' });
+    }
+
+    order.status = 'refunded';
+    await order.save();
+
+    const refundedUser = await User.findByIdAndUpdate(
+      order.userId,
+      { $inc: { balance: Number(order.price) || 0 } },
+      { new: true }
+    );
+
+    io.emit('orderFulfilled', {
+      userId: String(order.userId),
+      orderId: String(order._id),
+      orderCode: order.orderCode,
+      productName: order.productName,
+      refunded: true
+    });
+
+    sendDiscordAlert(
+      "↩️ ยกเลิกและคืนเงินออเดอร์ XTRAXIA แล้ว",
+      `**รหัสคำสั่งซื้อ:** \`#${order.orderCode}\`\n**ลูกค้า:** ${refundedUser ? `${refundedUser.username}#${refundedUser.tag || '0000'}` : order.userId}\n**สินค้า:** ${order.productName}\n**คืนเงินเข้ากระเป๋า:** ฿${Number(order.price || 0).toFixed(2)}`,
+      15158332
+    );
+
+    res.json({ success: true, message: `✓ ยกเลิกและคืนเงิน ฿${Number(order.price || 0).toFixed(2)} เข้ากระเป๋าลูกค้าเรียบร้อยแล้ว` });
+  } catch (err) {
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการคืนเงิน' });
+  }
+});
+
+// 🔄 ลูกค้าหรือแอดมินเช็กสถานะออเดอร์ XTRAXIA ที่ค้าง pending / review
+app.post('/api/orders/:id/check-xtraxia', verifyToken, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'ไม่พบคำสั่งซื้อนี้' });
+    const reqUser = await User.findById(req.userId).select('isAdmin').lean();
+    if (String(order.userId) !== String(req.userId) && !reqUser?.isAdmin) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงคำสั่งซื้อนี้' });
+    }
+    if (order.status !== 'pending_xtraxia') {
+      return res.json({ success: true, status: order.status, order, message: 'คำสั่งซื้อนี้ดำเนินการเสร็จสิ้นแล้ว' });
+    }
+    if (!order.xtraxiaRef) {
+      return res.json({ success: true, status: order.status, order, message: 'แอดมินกำลังจัดเตรียมคีย์ให้คุณ กรุณารอสักครู่' });
+    }
+
+    const apiRes = await callXtraxiaApi('/orders/' + encodeURIComponent(order.xtraxiaRef));
+    if (!apiRes.ok) {
+      return res.status(400).json({ message: `❌ XTRAXIA: ${apiRes.error?.message || 'เช็กสถานะไม่สำเร็จ'}` });
+    }
+
+    const xOrder = apiRes.data?.order;
+    if (!xOrder) return res.status(500).json({ message: 'รูปแบบข้อมูลไม่ถูกต้อง' });
+
+    order.xtraxiaOrderStatus = xOrder.status;
+    if (xOrder.status === 'completed') {
+      order.licenseKey = Array.isArray(xOrder.keys) && xOrder.keys.length > 0 ? xOrder.keys.join('\n') : (xOrder.message || '');
+      order.status = 'completed';
+      await order.save();
+      io.emit('orderFulfilled', { userId: String(order.userId), orderId: String(order._id), orderCode: order.orderCode, productName: order.productName });
+      return res.json({ success: true, status: 'completed', order, message: '✓ ได้รับคีย์เรียบร้อยแล้ว!' });
+    }
+    if (xOrder.status === 'failed') {
+      order.status = 'refunded';
+      await order.save();
+      await User.findByIdAndUpdate(order.userId, { $inc: { balance: Number(order.price) || 0 } });
+      return res.json({ success: true, status: 'refunded', order, message: 'คำสั่งซื้อไม่สำเร็จ ระบบคืนเงินเข้ากระเป๋าคุณเรียบร้อยแล้ว' });
+    }
+
+    await order.save();
+    return res.json({ success: true, status: 'pending_xtraxia', xtraxiaStatus: xOrder.status, order, message: `ผู้ขายกำลังเตรียมของ (${xOrder.status}) กรุณาลองเช็กใหม่อีก 30-60 วินาที` });
+  } catch (err) {
+    res.status(500).json({ message: 'เช็กสถานะไม่สำเร็จ: ' + err.message });
+  }
+});
+
+// 🔧 รีเซ็ตเครื่อง (HWID) สำหรับคีย์ที่ซื้อจาก XTRAXIA
+app.post('/api/orders/:id/reset-hwid', verifyToken, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'ไม่พบคำสั่งซื้อนี้' });
+    const reqUser = await User.findById(req.userId).select('isAdmin').lean();
+    if (String(order.userId) !== String(req.userId) && !reqUser?.isAdmin) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์ใช้งานคำสั่งซื้อนี้' });
+    }
+    if (!order.isXtraxia || order.status !== 'completed' || !order.licenseKey) {
+      return res.status(400).json({ message: 'คำสั่งซื้อนี้ไม่รองรับการรีเซ็ต HWID' });
+    }
+
+    const firstKey = String(order.licenseKey).split(/\r?\n/).map(s => s.trim()).filter(Boolean)[0];
+    if (!firstKey) return res.status(400).json({ message: 'ไม่พบคีย์สำหรับรีเซ็ตเครื่อง' });
+
+    const payload = { key: firstKey };
+    if (order.apiOrderNo) payload.order_id = order.apiOrderNo;
+
+    const apiRes = await callXtraxiaApi('/keys/reset', payload);
+    if (!apiRes.ok) {
+      return res.status(400).json({ message: `❌ รีเซ็ตเครื่องไม่สำเร็จ: ${apiRes.error?.message || 'สินค้านี้ไม่รองรับหรือครบสิทธิ์รายวันแล้ว'}` });
+    }
+
+    res.json({ success: true, message: '✓ รีเซ็ตเครื่อง (HWID) สำเร็จแล้ว!', data: apiRes.data });
+  } catch (err) {
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการรีเซ็ตเครื่อง: ' + err.message });
   }
 });
 
@@ -2671,6 +3096,186 @@ setInterval(() => {
     runSync499k()
       .then((r) => console.log('🔄 Auto-Sync 499K (30m):', r.message))
       .catch((e) => console.error('Auto-Sync 499K Error:', e.message));
+  }
+}, 30 * 60 * 1000);
+
+// ==========================================
+// 🔑 ระบบเชื่อมต่อและซิงค์ API XTRAXIA RESELLER (รองรับ Auto-Sync ทุก 30 นาที)
+// ==========================================
+const XTRAXIA_API_BASE = 'https://xtraxiareseller.web2u.xyz/api/v1';
+
+async function callXtraxiaApi(apiPath, body = null) {
+  const apiKey = process.env.API_XTRAXIA_KEY;
+  if (!apiKey) {
+    return { ok: false, status: 500, error: { code: 'NO_API_KEY', message: 'ยังไม่ได้ตั้งค่า API_XTRAXIA_KEY บนเซิร์ฟเวอร์' } };
+  }
+  const res = await fetch(`${XTRAXIA_API_BASE}${apiPath}`, {
+    method: body ? 'POST' : 'GET',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: body ? JSON.stringify(body) : undefined
+  });
+
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    if (text.includes('Just a moment') || res.status === 403) {
+      return { ok: false, status: res.status, error: { code: 'CLOUDFLARE_BLOCK', message: 'ติดด่านตรวจ Cloudflare กรุณาแจ้งร้าน XTRAXIA เปิด path /api/v1/' } };
+    }
+    return { ok: false, status: res.status, error: { code: 'INVALID_RESPONSE', message: 'เซิร์ฟเวอร์ XTRAXIA ตอบกลับผิดรูปแบบ' } };
+  }
+
+  if (!json || !json.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: json?.error || { code: 'API_ERROR', message: 'ไม่สามารถเชื่อมต่อ XTRAXIA ได้' }
+    };
+  }
+  return { ok: true, status: res.status, data: json.data };
+}
+
+function calcXtraxiaSellPrice(rawCost) {
+  const cost = Number(rawCost) || 0;
+  let profit = 15;
+  if (cost >= 500) profit = 100;
+  else if (cost >= 300) profit = 70;
+  else if (cost >= 150) profit = 50;
+  else if (cost >= 80) profit = 30;
+  else if (cost >= 40) profit = 20;
+  return Math.ceil((cost + profit) / 10) * 10;
+}
+
+let isSyncingXtraxia = false;
+
+async function runSyncXtraxia() {
+  if (!process.env.API_XTRAXIA_KEY) {
+    return { success: false, message: 'ยังไม่ได้ตั้งค่า API_XTRAXIA_KEY' };
+  }
+  if (isSyncingXtraxia) {
+    return { success: false, message: 'กำลังซิงค์ข้อมูล XTRAXIA อยู่ กรุณารอสักครู่' };
+  }
+  isSyncingXtraxia = true;
+  try {
+    const apiRes = await callXtraxiaApi('/products');
+    if (!apiRes.ok) {
+      return { success: false, status: 400, message: `XTRAXIA: ${apiRes.error?.message || 'ดึงข้อมูลไม่สำเร็จ'}`, details: apiRes.error };
+    }
+    const remoteProducts = apiRes.data?.products;
+    if (!Array.isArray(remoteProducts)) {
+      return { success: false, status: 400, message: 'ข้อมูลจาก XTRAXIA ผิดรูปแบบ ไม่พบรายการสินค้า' };
+    }
+
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    for (const p of remoteProducts) {
+      const rawVariants = Array.isArray(p.variants) ? p.variants : [];
+      if (rawVariants.length === 0) continue;
+
+      const mappedVariants = rawVariants
+        .map(v => {
+          const cost = Number(v.price) || 0;
+          return {
+            id: String(v.id),
+            label: String(v.label || 'มาตรฐาน'),
+            durationMinutes: v.duration_minutes ?? null,
+            costPrice: cost,
+            price: calcXtraxiaSellPrice(cost),
+            stock: v.stock === null || v.stock === undefined ? null : (parseInt(v.stock, 10) || 0),
+            available: v.available !== false
+          };
+        })
+        .sort((a, b) => a.costPrice - b.costPrice);
+
+      const activeVariants = mappedVariants.filter(v => v.available !== false);
+      const baseVariant = activeVariants[0] || mappedVariants[0];
+      const lowestSellPrice = baseVariant ? baseVariant.price : 0;
+      const lowestCostPrice = baseVariant ? baseVariant.costPrice : 0;
+      const catName = (p.category && p.category.name) ? String(p.category.name).trim() : 'XTRAXIA';
+      const totalStockVal = computeXtraxiaProductStock({ xtraxiaAvailable: p.available !== false, xtraxiaVariants: mappedVariants });
+      const numericApiStock = totalStockVal === 'unlimited' ? 999 : totalStockVal;
+
+      const existingProduct = await Product.findOne({ xtraxiaProductId: String(p.id) });
+
+      if (existingProduct) {
+        if (!existingProduct.isCustomPrice) {
+          existingProduct.price = lowestSellPrice;
+        }
+        existingProduct.name = p.name || existingProduct.name;
+        if (p.description) existingProduct.description = p.description;
+        existingProduct.category = catName;
+        existingProduct.image = p.image || existingProduct.image || '/images/5.jpg';
+        existingProduct.badge = p.badge || existingProduct.badge || 'AUTO KEY';
+        existingProduct.isXtraxia = true;
+        existingProduct.xtraxiaAvailable = p.available !== false;
+        existingProduct.xtraxiaVariants = mappedVariants;
+        existingProduct.costPrice = lowestCostPrice;
+        existingProduct.apiStock = numericApiStock;
+        await existingProduct.save();
+        updatedCount++;
+      } else {
+        const newProduct = new Product({
+          name: p.name || 'ไม่มีชื่อสินค้า',
+          description: p.description || 'คีย์ลิขสิทธิ์แท้ ส่งอัตโนมัติทันที 24 ชม.',
+          category: catName,
+          price: lowestSellPrice,
+          badge: p.badge || 'AUTO KEY',
+          image: p.image || '/images/5.jpg',
+          isXtraxia: true,
+          xtraxiaProductId: String(p.id),
+          xtraxiaAvailable: p.available !== false,
+          xtraxiaVariants: mappedVariants,
+          costPrice: lowestCostPrice,
+          apiStock: numericApiStock
+        });
+        await newProduct.save();
+        addedCount++;
+      }
+    }
+
+    return {
+      success: true,
+      addedCount,
+      updatedCount,
+      message: `ซิงค์ XTRAXIA สำเร็จ! เพิ่มใหม่ ${addedCount} รายการ, อัปเดต ${updatedCount} รายการ`
+    };
+  } finally {
+    isSyncingXtraxia = false;
+  }
+}
+
+app.post('/api/admin/sync-xtraxia', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const result = await runSyncXtraxia();
+    if (!result.success) {
+      return res.status(result.status || 400).json(result);
+    }
+    res.json({ success: true, message: result.message });
+  } catch (err) {
+    console.error("XTRAXIA Sync Error:", err);
+    res.status(500).json({ success: false, message: `ระบบพัง: ${err.message}` });
+  }
+});
+
+// ⏱️ ตั้งเวลา Auto-Sync สต็อก XTRAXIA อัตโนมัติทุก 30 นาที
+setTimeout(() => {
+  if (process.env.API_XTRAXIA_KEY) {
+    runSyncXtraxia()
+      .then((r) => console.log('🔄 Auto-Sync XTRAXIA (Startup):', r.message))
+      .catch((e) => console.error('Auto-Sync XTRAXIA Error:', e.message));
+  }
+}, 20000);
+
+setInterval(() => {
+  if (process.env.API_XTRAXIA_KEY) {
+    runSyncXtraxia()
+      .then((r) => console.log('🔄 Auto-Sync XTRAXIA (30m):', r.message))
+      .catch((e) => console.error('Auto-Sync XTRAXIA Error:', e.message));
   }
 }, 30 * 60 * 1000);
 

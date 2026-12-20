@@ -3187,6 +3187,84 @@ function calcXtraxiaSellPrice(rawCost) {
   return Math.ceil((cost + profit) / 10) * 10;
 }
 
+function normalizeXtraxiaName(str) {
+  return String(str || '')
+    .replace(/\s*-\s*XTRAXIA\s*$/i, '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeXtraxiaVarKey(label, durationMinutes) {
+  const l = String(label || '').toLowerCase().trim();
+  if (l.includes('lifetime') || l.includes('ถาวร') || l.includes('ถาว')) return 'lifetime';
+  if (durationMinutes && Number.isFinite(Number(durationMinutes))) {
+    const mins = Number(durationMinutes);
+    if (mins > 0) return `m_${mins}`;
+  }
+  const dayMatch = l.match(/(\d+)\s*(?:วัน|day|days|d\b)/i);
+  if (dayMatch) return `m_${parseInt(dayMatch[1], 10) * 1440}`;
+  const hrMatch = l.match(/(\d+)\s*(?:ชั่วโมง|ชม\.?|hr|hour|hours|h\b)/i);
+  if (hrMatch) return `m_${parseInt(hrMatch[1], 10) * 60}`;
+  return l.replace(/\s+/g, '');
+}
+
+async function fetchXtraxiaStoreRetailPrices() {
+  const storeProducts = [];
+  try {
+    const listRes = await fetch('https://xtraxiastore.com/products', { signal: AbortSignal.timeout(12000) });
+    if (!listRes.ok) return storeProducts;
+    const html = await listRes.text();
+    const prodPaths = [...new Set([...html.matchAll(/\/product\/id\/[a-zA-Z0-9_-]+/g)].map(m => m[0]))];
+
+    for (let i = 0; i < prodPaths.length; i += 10) {
+      const batch = prodPaths.slice(i, i + 10);
+      const results = await Promise.all(batch.map(async (pPath) => {
+        try {
+          const pRes = await fetch(`https://xtraxiastore.com${pPath}`, { signal: AbortSignal.timeout(10000) });
+          if (!pRes.ok) return null;
+          const pHtml = await pRes.text();
+          const tm = pHtml.match(/<title>([^<]+)<\/title>/);
+          const rawTitle = tm ? tm[1].replace(/\s*-\s*XTRAXIA\s*$/i, '').replace(/\s*\|.*$/, '').trim() : '';
+          const vm = pHtml.match(/\\"variants\\":(\[.*?\])/);
+          if (!rawTitle || !vm) return null;
+          const parsedVars = JSON.parse(vm[1].replace(/\\"/g, '"'));
+          return {
+            rawTitle,
+            normTitle: normalizeXtraxiaName(rawTitle),
+            variants: parsedVars.map(v => ({
+              name: String(v.name || ''),
+              key: normalizeXtraxiaVarKey(v.name, null),
+              price: Number(v.finalPrice ?? v.listPrice ?? 0)
+            }))
+          };
+        } catch (e) {
+          return null;
+        }
+      }));
+      for (const r of results) if (r) storeProducts.push(r);
+    }
+  } catch (e) {
+    console.warn('⚠️ Fetch xtraxiastore.com retail prices failed:', e.message);
+  }
+  return storeProducts;
+}
+
+function findMatchingStoreProduct(apiProdName, storeProducts) {
+  if (!storeProducts || storeProducts.length === 0) return null;
+  const rawLower = String(apiProdName || '').toLowerCase().trim();
+  const normApi = normalizeXtraxiaName(apiProdName);
+  if (!normApi) return null;
+
+  let found = storeProducts.find(sp => sp.rawTitle.toLowerCase() === rawLower || sp.normTitle === normApi);
+  if (found) return found;
+
+  found = storeProducts.find(sp => sp.normTitle.includes(normApi) || normApi.includes(sp.normTitle));
+  return found || null;
+}
+
 let isSyncingXtraxia = false;
 
 async function runSyncXtraxia() {
@@ -3198,7 +3276,10 @@ async function runSyncXtraxia() {
   }
   isSyncingXtraxia = true;
   try {
-    const apiRes = await callXtraxiaApi('/products');
+    const [apiRes, storeRetailList] = await Promise.all([
+      callXtraxiaApi('/products'),
+      fetchXtraxiaStoreRetailPrices()
+    ]);
     if (!apiRes.ok) {
       return { success: false, status: 400, message: `XTRAXIA: ${apiRes.error?.message || 'ดึงข้อมูลไม่สำเร็จ'}`, details: apiRes.error };
     }
@@ -3209,20 +3290,33 @@ async function runSyncXtraxia() {
 
     let addedCount = 0;
     let updatedCount = 0;
+    let retailMatchedCount = 0;
 
     for (const p of remoteProducts) {
       const rawVariants = Array.isArray(p.variants) ? p.variants : [];
       if (rawVariants.length === 0) continue;
 
+      const storeMatch = findMatchingStoreProduct(p.name, storeRetailList);
+      if (storeMatch) retailMatchedCount++;
+
       const mappedVariants = rawVariants
         .map(v => {
           const cost = Number(v.price) || 0;
+          let sellPrice = calcXtraxiaSellPrice(cost);
+          if (storeMatch && Array.isArray(storeMatch.variants)) {
+            const vKey = normalizeXtraxiaVarKey(v.label, v.duration_minutes);
+            const matchedVar = storeMatch.variants.find(sv => sv.key === vKey) ||
+              storeMatch.variants.find(sv => sv.name.toLowerCase().trim() === String(v.label || '').toLowerCase().trim());
+            if (matchedVar && Number.isFinite(matchedVar.price) && matchedVar.price >= cost) {
+              sellPrice = matchedVar.price;
+            }
+          }
           return {
             id: String(v.id),
             label: String(v.label || 'มาตรฐาน'),
             durationMinutes: v.duration_minutes ?? null,
             costPrice: cost,
-            price: calcXtraxiaSellPrice(cost),
+            price: sellPrice,
             stock: v.stock === null || v.stock === undefined ? null : (parseInt(v.stock, 10) || 0),
             available: v.available !== false
           };
@@ -3295,7 +3389,8 @@ async function runSyncXtraxia() {
       success: true,
       addedCount,
       updatedCount,
-      message: `ซิงค์ XTRAXIA สำเร็จ! เพิ่มใหม่ ${addedCount} รายการ, อัปเดต ${updatedCount} รายการ`
+      retailMatchedCount,
+      message: `ซิงค์ XTRAXIA สำเร็จ! เพิ่มใหม่ ${addedCount} รายการ, อัปเดต ${updatedCount} รายการ (ตั้งราคาตรง xtraxiastore.com ${retailMatchedCount} รายการ)`
     };
   } finally {
     isSyncingXtraxia = false;

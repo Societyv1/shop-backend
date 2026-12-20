@@ -2109,8 +2109,10 @@ app.post('/api/orders', verifyToken, async (req, res) => {
           }
 
           const pendingCode = 'SOC-' + crypto.randomBytes(4).toString('hex').toUpperCase();
-          const topupNeeded = Number.isFinite(orderCostPrice) ? orderCostPrice : Math.max(0, finalPrice - 15);
-          const expectedProfit = Math.max(0, finalPrice - topupNeeded);
+          const baseCost = Number.isFinite(orderCostPrice) ? orderCostPrice : Math.max(0, finalPrice - 15);
+          const topupGross = calcXtraxiaTopupGross(baseCost);
+          const topupFee = Math.max(0, topupGross - baseCost);
+          const expectedProfit = Math.max(0, finalPrice - topupGross);
 
           const pendingOrder = new Order({
             userId: updatedUserPending._id,
@@ -2122,7 +2124,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
             xtraxiaVariantLabel: chosenXtraxiaVariant.label,
             xtraxiaRef: null,
             xtraxiaOrderStatus: 'insufficient_balance',
-            costPrice: topupNeeded,
+            costPrice: baseCost,
             productName: safeProductName,
             price: finalPrice,
             licenseKey: null,
@@ -2136,10 +2138,10 @@ app.post('/api/orders', verifyToken, async (req, res) => {
             `**รหัสคำสั่งซื้อ:** \`#${pendingCode}\`\n**ลูกค้า:** ${updatedUserPending.username}#${updatedUserPending.tag || '0000'}\n**สินค้า:** ${safeProductName}\n` +
             `────────────────────\n` +
             `💵 **ลูกค้าจ่ายแล้ว:** \`฿${finalPrice.toFixed(2)}\`\n` +
-            `🏦 **ยอดที่ต้องเติมเข้า XTRAXIA:** **\`฿${topupNeeded.toFixed(2)}\`**\n` +
+            `🏦 **ยอดซองที่ต้องเติมเข้า XTRAXIA:** **\`฿${topupGross.toFixed(2)}\`** *(รวมค่าธรรมเนียมซอง 2.9% ~฿${topupFee.toFixed(2)} • ต้นทุน ฿${baseCost.toFixed(2)})*\n` +
             `💰 **กำไรสุทธิของคุณ:** \`+฿${expectedProfit.toFixed(2)}\`\n` +
             `────────────────────\n` +
-            `📌 **ขั้นตอนทำรายการ:**\n1. เติมเงินเข้าเว็บ XTRAXIA RESELLER จำนวน **฿${topupNeeded.toFixed(2)}**\n2. เข้าหน้า **👑 จัดการหลังบ้าน → ⏳ คิวรอส่ง API**\n3. กดปุ่ม **🚀 ส่งของ XTRAXIA อัตโนมัติ** ระบบจะส่งคีย์ให้ลูกค้าทันที!`,
+            `📌 **ขั้นตอนทำรายการ:**\n1. สร้างซอง TrueMoney เข้าเว็บ XTRAXIA จำนวน **฿${topupGross.toFixed(2)}** (ขั้นต่ำ 10 บาท)\n2. เข้าหน้า **👑 จัดการหลังบ้าน → ⏳ คิวรอส่ง API**\n3. กดปุ่ม **🚀 ส่งของ XTRAXIA อัตโนมัติ** ระบบจะส่งคีย์ให้ลูกค้าทันที!`,
             16753920
           );
 
@@ -2315,15 +2317,20 @@ app.get('/api/admin/pending-499k', verifyToken, verifyAdmin, async (req, res) =>
     const enriched = pendingOrders.map(o => {
       const u = userMap.get(String(o.userId));
       const paid = Number(o.price) || 0;
+      const isX = Boolean(o.isXtraxia || o.status === 'pending_xtraxia');
       const cost = Number.isFinite(Number(o.costPrice)) && o.costPrice !== null ? Number(o.costPrice) : Math.max(0, paid - 15);
+      const topupNeeded = isX ? calcXtraxiaTopupGross(cost) : cost;
+      const topupFee = isX ? Math.max(0, topupNeeded - cost) : 0;
       return {
         ...o,
-        provider: o.isXtraxia || o.status === 'pending_xtraxia' ? 'XTRAXIA' : '499K',
+        provider: isX ? 'XTRAXIA' : '499K',
         buyerUsername: u ? u.username : 'Unknown',
         buyerTag: u ? u.tag : '',
         buyerEmail: u ? u.email : '',
-        topupNeeded: cost,
-        expectedProfit: Math.max(0, paid - cost)
+        baseCost: cost,
+        topupFee,
+        topupNeeded,
+        expectedProfit: Math.max(0, paid - topupNeeded)
       };
     });
 
@@ -3174,6 +3181,17 @@ async function callXtraxiaApi(apiPath, body = null) {
     };
   }
   return { ok: true, status: res.status, data: json.data };
+}
+
+function calcXtraxiaTopupGross(netCost) {
+  const cost = Math.max(0, Number(netCost) || 0);
+  if (cost <= 0) return 0;
+  // ซอง TrueMoney เข้า XTRAXIA หักค่าธรรมเนียม 2.9% ต่อซอง + ปัดเศษ (ขั้นต่ำ 10 บาท)
+  let gross = Math.max(10, Math.ceil(cost / 0.971));
+  while (Math.floor(gross * 0.971) < cost) {
+    gross += 1;
+  }
+  return gross;
 }
 
 function calcXtraxiaSellPrice(rawCost) {

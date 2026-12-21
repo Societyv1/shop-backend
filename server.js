@@ -3336,6 +3336,41 @@ function extractXtraxiaDescriptionFromHtml(pHtml) {
   return cleanXtraxiaDescription(decoded);
 }
 
+function extractXtraxiaImageFromHtml(pHtml) {
+  const og = pHtml.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+  if (og && og[1]) {
+    const raw = og[1].replace(/&amp;/g, '&');
+    const srcMatch = raw.match(/[?&]src=([^&]+)/);
+    if (srcMatch && srcMatch[1]) {
+      const decodedPath = decodeURIComponent(srcMatch[1]);
+      if (decodedPath.startsWith('/')) return `https://xtraxiastore.com${decodedPath}`;
+      if (decodedPath.startsWith('http')) return decodedPath;
+    }
+    if (raw.startsWith('/')) return `https://xtraxiastore.com${raw}`;
+    if (raw.startsWith('http')) return raw;
+  }
+  const gm = pHtml.match(/\\"gallery\\":\[\\"([^\\"]+)\\"/);
+  if (gm && gm[1]) {
+    return gm[1].startsWith('/') ? `https://xtraxiastore.com${gm[1]}` : gm[1];
+  }
+  return '';
+}
+
+function resolvePermanentXtraxiaImage(apiImg, storeMatch) {
+  const storeImg = storeMatch && storeMatch.image ? storeMatch.image : '';
+  const raw = String(apiImg || '').trim();
+  const isExpiringDiscord = /^https?:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(raw);
+  const isBlockedHost = /inficoz\.xyz/i.test(raw);
+  if (isExpiringDiscord || isBlockedHost) {
+    if (storeImg) return storeImg;
+    if (isExpiringDiscord) {
+      const file = raw.split('/').pop().split('?')[0].replace(/\.png$/i, '.webp');
+      if (file) return `https://xtraxiastore.com/uploads/images/xtraxiastore/products/${file}`;
+    }
+  }
+  return raw || storeImg || '/images/5.jpg';
+}
+
 async function fetchXtraxiaStoreRetailPrices() {
   const storeProducts = [];
   try {
@@ -3357,10 +3392,12 @@ async function fetchXtraxiaStoreRetailPrices() {
           if (!rawTitle || !vm) return null;
           const parsedVars = JSON.parse(vm[1].replace(/\\"/g, '"'));
           const description = extractXtraxiaDescriptionFromHtml(pHtml);
+          const image = extractXtraxiaImageFromHtml(pHtml);
           return {
             rawTitle,
             normTitle: normalizeXtraxiaName(rawTitle),
             description,
+            image,
             variants: parsedVars.map(v => ({
               name: String(v.name || ''),
               key: normalizeXtraxiaVarKey(v.name, null),
@@ -3525,7 +3562,8 @@ async function runSyncXtraxia() {
         if (syncedStoreDesc) existingProduct.description = syncedStoreDesc;
         else if (p.description) existingProduct.description = p.description;
         existingProduct.category = catName;
-        existingProduct.image = p.image || existingProduct.image || '/images/5.jpg';
+        const resolvedImg = resolvePermanentXtraxiaImage(p.image || existingProduct.image, storeMatch);
+        existingProduct.image = resolvedImg;
         existingProduct.badge = p.badge || existingProduct.badge || 'AUTO KEY';
         existingProduct.isXtraxia = true;
         existingProduct.xtraxiaAvailable = p.available !== false;
@@ -3541,7 +3579,7 @@ async function runSyncXtraxia() {
           category: catName,
           price: lowestSellPrice,
           badge: p.badge || 'AUTO KEY',
-          image: p.image || '/images/5.jpg',
+          image: resolvePermanentXtraxiaImage(p.image, storeMatch),
           isXtraxia: true,
           xtraxiaProductId: String(p.id),
           xtraxiaAvailable: p.available !== false,

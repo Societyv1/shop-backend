@@ -814,15 +814,15 @@ app.get('/api/products', async (req, res) => {
     const availableKeys = await Key.find({ isUsed: false });
 
     const productsWithStock = products.map(p => {
-      if (p.name.toUpperCase().includes('CMD')) {
-        const stockCount = availableKeys.filter(k => k.productName === p.name).length;
-        return { ...p, stock: stockCount }; 
-      }
       if (p.is499k) {
         return { ...p, stock: p.apiStock }; // แสดงสต็อกตรงๆ จาก 499K
       }
       if (p.isXtraxia) {
         return { ...p, stock: computeXtraxiaProductStock(p) }; // แสดงสต็อกรวมจาก XTRAXIA
+      }
+      if (p.name && p.name.toUpperCase().includes('CMD')) {
+        const stockCount = availableKeys.filter(k => k.productName === p.name).length;
+        return { ...p, stock: stockCount }; 
       }
       return { ...p, stock: 'unlimited' };
     });
@@ -841,13 +841,13 @@ app.get('/api/products/:id', async (req, res) => {
     const product = await Product.findById(req.params.id).lean();
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
-    if (product.name && product.name.toUpperCase().includes('CMD')) {
-      const stockCount = await Key.countDocuments({ productName: product.name, isUsed: false });
-      product.stock = stockCount;
-    } else if (product.is499k) {
+    if (product.is499k) {
       product.stock = product.apiStock;
     } else if (product.isXtraxia) {
       product.stock = computeXtraxiaProductStock(product);
+    } else if (product.name && product.name.toUpperCase().includes('CMD')) {
+      const stockCount = await Key.countDocuments({ productName: product.name, isUsed: false });
+      product.stock = stockCount;
     } else {
       product.stock = 'unlimited';
     }

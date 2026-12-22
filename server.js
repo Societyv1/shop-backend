@@ -185,6 +185,7 @@ const productSchema = new mongoose.Schema({
   imagePosY: { type: Number, default: 50 },
   imageZoom: { type: Number, default: 1 },
   videoUrl: { type: String, default: '' },
+  downloadUrl: { type: String, default: '' },
   soldCount: { type: Number, default: 0 },
   is499k: { type: Boolean, default: false }, 
   apiProductId: { type: String, default: null }, 
@@ -287,6 +288,7 @@ const orderSchema = new mongoose.Schema({
   xtraxiaVariantLabel: { type: String, default: null },
   xtraxiaRef: { type: String, default: null },
   xtraxiaOrderStatus: { type: String, default: null },
+  downloadUrl: { type: String, default: '' },
   costPrice: { type: Number, default: null },
   durationDays: { type: Number, default: null },
   requestedStartAt: { type: Date, default: null },
@@ -918,7 +920,7 @@ const handleUpdateProduct = async (req, res) => {
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้า' });
 
-    const { name, description, category, price, newPrice, badge, image, imagePosX, imagePosY, imageZoom, videoUrl, apiStock, isPinned, denuvo, is499k, xtraxiaVariants } = req.body;
+    const { name, description, category, price, newPrice, badge, image, imagePosX, imagePosY, imageZoom, videoUrl, downloadUrl, apiStock, isPinned, denuvo, is499k, xtraxiaVariants } = req.body;
 
     const targetPrice = price !== undefined ? price : newPrice;
     let priceChanged = false;
@@ -962,6 +964,7 @@ const handleUpdateProduct = async (req, res) => {
     if (imagePosY !== undefined && !isNaN(parseFloat(imagePosY))) product.imagePosY = Math.max(0, Math.min(100, parseFloat(imagePosY)));
     if (imageZoom !== undefined && !isNaN(parseFloat(imageZoom))) product.imageZoom = Math.max(1, Math.min(2.5, parseFloat(imageZoom)));
     if (videoUrl !== undefined) product.videoUrl = String(videoUrl || '').trim();
+    if (downloadUrl !== undefined) product.downloadUrl = String(downloadUrl || '').trim();
     if (apiStock !== undefined) product.apiStock = parseInt(apiStock) || 0;
     if (isPinned !== undefined) product.isPinned = Boolean(isPinned);
     if (denuvo !== undefined) product.denuvo = Boolean(denuvo);
@@ -1025,7 +1028,7 @@ app.post('/api/admin/products/:id/delete', verifyToken, verifyAdmin, handleDelet
 // 📌 เพิ่มสินค้าใหม่เข้าระบบ (Admin)
 const handleCreateProduct = async (req, res) => {
   try {
-    const { name, description, category, price, badge, image, imagePosX, imagePosY, imageZoom, videoUrl, isPinned, is499k, apiProductId, apiStock, denuvo } = req.body;
+    const { name, description, category, price, badge, image, imagePosX, imagePosY, imageZoom, videoUrl, downloadUrl, isPinned, is499k, apiProductId, apiStock, denuvo } = req.body;
     if (!name || price === undefined || isNaN(parseFloat(price)) || parseFloat(price) < 0) {
       return res.status(400).json({ message: 'กรุณากรอกชื่อสินค้าและราคาที่ถูกต้อง (ต้องเป็นตัวเลขและไม่ต่ำกว่า 0)' });
     }
@@ -1041,6 +1044,7 @@ const handleCreateProduct = async (req, res) => {
       imagePosY: imagePosY !== undefined && !isNaN(parseFloat(imagePosY)) ? Math.max(0, Math.min(100, parseFloat(imagePosY))) : 50,
       imageZoom: imageZoom !== undefined && !isNaN(parseFloat(imageZoom)) ? Math.max(1, Math.min(2.5, parseFloat(imageZoom))) : 1,
       videoUrl: String(videoUrl || '').trim(),
+      downloadUrl: String(downloadUrl || '').trim(),
       isPinned: Boolean(isPinned),
       is499k: Boolean(is499k),
       apiProductId: apiProductId || null,
@@ -1868,8 +1872,51 @@ app.get('/api/recent-orders', async (req, res) => {
   }
 });
 
+function extractXtraxiaDownloadUrl(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  const candidates = [
+    obj.download_url, obj.downloadUrl, obj.loader_url, obj.loaderUrl,
+    obj.file_url, obj.fileUrl, obj.guide_url, obj.guideUrl,
+    obj.setup_url, obj.setupUrl, obj.download_link, obj.downloadLink,
+    obj.download, obj.link, obj.url
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && /^https?:\/\//i.test(c.trim())) {
+      return c.trim();
+    }
+  }
+  const textFields = [obj.message, obj.note, obj.instructions, obj.instruction, obj.description];
+  for (const t of textFields) {
+    if (typeof t === 'string') {
+      const m = t.match(/https?:\/\/[^\s"'<>]+/i);
+      if (m && m[0]) return m[0];
+    }
+  }
+  return '';
+}
+
 app.get('/api/orders', verifyToken, async (req, res) => {
-  res.json(await Order.find({ userId: req.userId }).sort({ createdAt: -1 }));
+  try {
+    const orders = await Order.find({ userId: req.userId }).sort({ createdAt: -1 }).lean();
+    const productIds = [...new Set(orders.filter(o => o.productId).map(o => String(o.productId)))];
+    const products = productIds.length > 0
+      ? await Product.find({ _id: { $in: productIds } }).select('downloadUrl videoUrl').lean()
+      : [];
+    const prodMap = new Map(products.map(p => [String(p._id), p]));
+
+    const enriched = orders.map(o => {
+      const p = o.productId ? prodMap.get(String(o.productId)) : null;
+      return {
+        ...o,
+        downloadUrl: (o.downloadUrl && String(o.downloadUrl).trim()) || (p && p.downloadUrl ? String(p.downloadUrl).trim() : ''),
+        videoUrl: p && p.videoUrl ? String(p.videoUrl).trim() : ''
+      };
+    });
+    res.json(enriched);
+  } catch (err) {
+    console.error('GET /api/orders error:', err);
+    res.status(500).json({ message: 'โหลดประวัติคำสั่งซื้อไม่สำเร็จ' });
+  }
 });
 
 app.post('/api/orders', verifyToken, async (req, res) => {
@@ -2002,6 +2049,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       ? `${product.name} (${chosenXtraxiaVariant.label})`
       : product.name;
     let assignedKey = null;
+    let orderDownloadUrl = (product.downloadUrl && String(product.downloadUrl).trim()) || '';
     let apiOrderNo = null; 
     let orderStartAt = null;
     let orderExpiresAt = null;
@@ -2235,6 +2283,8 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       } else {
         assignedKey = xOrder.message || 'กำลังจัดเตรียมคีย์ (ติดต่อแอดมินหากไม่ขึ้น)';
       }
+      const xOrderDl = extractXtraxiaDownloadUrl(xOrder);
+      if (xOrderDl) orderDownloadUrl = xOrderDl;
 
       if (chosenXtraxiaVariant.stock !== null && chosenXtraxiaVariant.stock !== undefined) {
         chosenXtraxiaVariant.stock = Math.max(0, chosenXtraxiaVariant.stock - 1);
@@ -2276,6 +2326,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
       productName: safeProductName, 
       price: finalPrice, 
       licenseKey: assignedKey, 
+      downloadUrl: orderDownloadUrl,
       apiOrderNo: apiOrderNo, 
       status: 'completed',
       startAt: orderStartAt,
@@ -3570,6 +3621,8 @@ async function runSyncXtraxia() {
         existingProduct.xtraxiaVariants = mergedVariants;
         existingProduct.costPrice = lowestCostPrice;
         existingProduct.apiStock = numericApiStock;
+        const apiDlUrl = extractXtraxiaDownloadUrl(p);
+        if (apiDlUrl && !existingProduct.downloadUrl) existingProduct.downloadUrl = apiDlUrl;
         await existingProduct.save();
         updatedCount++;
       } else {
@@ -3585,7 +3638,8 @@ async function runSyncXtraxia() {
           xtraxiaAvailable: p.available !== false,
           xtraxiaVariants: mappedVariants,
           costPrice: lowestCostPrice,
-          apiStock: numericApiStock
+          apiStock: numericApiStock,
+          downloadUrl: extractXtraxiaDownloadUrl(p)
         });
         await newProduct.save();
         addedCount++;

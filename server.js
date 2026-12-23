@@ -3162,7 +3162,9 @@ async function runSync499k() {
         if (!existingProduct.isCustomPrice) {
           existingProduct.price = myPrice;
         }
-        existingProduct.image = p.image || '/images/5.jpg';
+        if (!String(existingProduct.image || '').startsWith('data:')) {
+          existingProduct.image = p.image || existingProduct.image || '/images/5.jpg';
+        }
         existingProduct.apiStock = parseInt(p.stock) || 0;
         existingProduct.costPrice = rawPrice;
         existingProduct.denuvo = p.denuvo || false;
@@ -3636,8 +3638,10 @@ async function runSyncXtraxia() {
         if (syncedStoreDesc) existingProduct.description = syncedStoreDesc;
         else if (p.description) existingProduct.description = p.description;
         existingProduct.category = catName;
-        const resolvedImg = resolvePermanentXtraxiaImage(p.image || existingProduct.image, storeMatch);
-        existingProduct.image = resolvedImg;
+        if (!String(existingProduct.image || '').startsWith('data:')) {
+          const resolvedImg = resolvePermanentXtraxiaImage(p.image || existingProduct.image, storeMatch);
+          existingProduct.image = resolvedImg;
+        }
         existingProduct.badge = p.badge || existingProduct.badge || 'AUTO KEY';
         existingProduct.isXtraxia = true;
         existingProduct.xtraxiaAvailable = p.available !== false;

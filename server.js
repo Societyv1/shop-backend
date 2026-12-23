@@ -2615,6 +2615,8 @@ app.post('/api/admin/orders/:id/fulfill-xtraxia', verifyToken, verifyAdmin, asyn
     order.licenseKey = Array.isArray(xOrder.keys) && xOrder.keys.length > 0
       ? xOrder.keys.join('\n')
       : (xOrder.message || 'ส่งสำเร็จ (ติดต่อแอดมินหากคีย์ไม่ขึ้น)');
+    const xFulfillDl = extractXtraxiaDownloadUrl(xOrder);
+    if (xFulfillDl) order.downloadUrl = xFulfillDl;
     order.status = 'completed';
     order.xtraxiaOrderStatus = 'completed';
     await order.save();
@@ -2715,6 +2717,8 @@ app.post('/api/orders/:id/check-xtraxia', verifyToken, async (req, res) => {
     order.xtraxiaOrderStatus = xOrder.status;
     if (xOrder.status === 'completed') {
       order.licenseKey = Array.isArray(xOrder.keys) && xOrder.keys.length > 0 ? xOrder.keys.join('\n') : (xOrder.message || '');
+      const xCheckDl = extractXtraxiaDownloadUrl(xOrder);
+      if (xCheckDl) order.downloadUrl = xCheckDl;
       order.status = 'completed';
       await order.save();
       io.emit('orderFulfilled', { userId: String(order.userId), orderId: String(order._id), orderCode: order.orderCode, productName: order.productName });

@@ -1848,19 +1848,38 @@ app.get('/api/recent-orders', async (req, res) => {
     const userMap = {};
     users.forEach(u => { userMap[String(u._id)] = u.username; });
 
+    const productIds = [...new Set(recentOrders.map(o => o.productId).filter(Boolean).map(String))];
     const productNames = [...new Set(recentOrders.map(o => o.productName).filter(Boolean))];
-    const prods = await Product.find({ name: { $in: productNames } }).select('name image').lean();
-    const prodImgMap = {};
-    prods.forEach(p => { prodImgMap[p.name] = p.image; });
+    const baseNames = [...new Set(productNames.map(n => String(n).replace(/\s*\([^)]*\)\s*$/, '').trim()).filter(Boolean))];
+    const prods = await Product.find({
+      $or: [
+        ...(productIds.length > 0 ? [{ _id: { $in: productIds } }] : []),
+        { name: { $in: [...new Set([...productNames, ...baseNames])] } }
+      ]
+    }).select('name image').lean();
+    const prodImgById = {};
+    const prodImgByName = {};
+    prods.forEach(p => {
+      if (p._id) prodImgById[String(p._id)] = p.image;
+      if (p.name) prodImgByName[p.name] = p.image;
+    });
 
-    const webshopItems = recentOrders.map(o => ({
-      _id: o._id,
-      productName: o.productName,
-      buyerName: maskBuyerName(userMap[String(o.userId)] || 'Member'),
-      image: prodImgMap[o.productName] || guessProductImage(o.productName),
-      createdAt: o.createdAt,
-      tag: 'ซื้อแล้ว'
-    }));
+    const webshopItems = recentOrders.map(o => {
+      const strippedName = String(o.productName || '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+      const matchedImage =
+        (o.productId && prodImgById[String(o.productId)]) ||
+        prodImgByName[o.productName] ||
+        (strippedName && prodImgByName[strippedName]) ||
+        guessProductImage(o.productName);
+      return {
+        _id: o._id,
+        productName: o.productName,
+        buyerName: maskBuyerName(userMap[String(o.userId)] || 'Member'),
+        image: matchedImage,
+        createdAt: o.createdAt,
+        tag: 'ซื้อแล้ว'
+      };
+    });
 
     const merged = [...webshopItems, ...(ticketData.items || []).slice(0, 12)]
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))

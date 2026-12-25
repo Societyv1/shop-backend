@@ -274,6 +274,7 @@ const sitePopupSchema = new mongoose.Schema({
   couponCode: { type: String, default: '' },
   ctaText: { type: String, default: 'ดูหมวดหมู่' },
   ctaPage: { type: String, default: 'shop' },
+  featuredProductIds: { type: [String], default: [] },
   updatedAt: { type: Date, default: Date.now }
 });
 
@@ -2850,6 +2851,40 @@ app.post('/api/admin/popup', verifyToken, verifyAdmin, async (req, res) => {
   } catch (err) {
     console.error('Admin popup save error:', err);
     res.status(500).json({ message: 'บันทึกการตั้งค่าโปสเตอร์ไม่สำเร็จ' });
+  }
+});
+
+app.get('/api/home-featured', async (req, res) => {
+  try {
+    const doc = await SitePopup.findOne({ key: 'home_featured' }).lean();
+    const ids = Array.isArray(doc?.featuredProductIds) ? doc.featuredProductIds.map(String).filter(Boolean) : [];
+    res.json({ productIds: ids });
+  } catch (err) {
+    res.json({ productIds: [] });
+  }
+});
+
+app.post('/api/admin/home-featured', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const raw = req.body?.productIds;
+    const cleanIds = Array.isArray(raw)
+      ? [...new Set(raw.map(x => String(x || '').trim()).filter(Boolean))].slice(0, 8)
+      : [];
+    const updated = await SitePopup.findOneAndUpdate(
+      { key: 'home_featured' },
+      { key: 'home_featured', featuredProductIds: cleanIds, updatedAt: new Date() },
+      { upsert: true, new: true }
+    );
+    io.emit('homeFeaturedUpdated', { productIds: updated.featuredProductIds || [] });
+    res.json({
+      success: true,
+      productIds: updated.featuredProductIds || [],
+      message: cleanIds.length > 0
+        ? `บันทึกสินค้ายอดฮิตหน้า Home (${cleanIds.length} รายการ) เรียบร้อยแล้ว!`
+        : 'รีเซ็ตเป็นแสดงสินค้าปักหมุดอัตโนมัติเรียบร้อยแล้ว'
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'บันทึกสินค้ายอดฮิตหน้า Home ไม่สำเร็จ' });
   }
 });
 

@@ -801,8 +801,12 @@ app.post('/api/checkin/claim', verifyToken, async (req, res) => {
   }
 });
 
+// ⏸️ ปิดขายสินค้า XTRAXIA ชั่วคราว (เปลี่ยนเป็น false เมื่อต้นทางเพิ่มลิงก์โหลดแล้ว เพื่อเปิดขายคืนทั้งหมดทันที)
+const XTRAXIA_TEMP_OUT_OF_STOCK = true;
+
 // 🔥 อัปเดตให้รองรับสต็อกของ 499K และ XTRAXIA ด้วย
 function computeXtraxiaProductStock(p) {
+  if (XTRAXIA_TEMP_OUT_OF_STOCK) return 0;
   if (!p || p.xtraxiaAvailable === false) return 0;
   const variants = Array.isArray(p.xtraxiaVariants) ? p.xtraxiaVariants : [];
   const activeVariants = variants.filter(v => v && v.available !== false);
@@ -1962,6 +1966,9 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     let chosenXtraxiaVariant = null;
 
     if (product.isXtraxia) {
+      if (XTRAXIA_TEMP_OUT_OF_STOCK) {
+        return res.status(400).json({ message: 'สินค้านี้ปิดขายชั่วคราว (รออัปเดตไฟล์ดาวน์โหลดจากระบบต้นทาง)' });
+      }
       if (product.xtraxiaAvailable === false) {
         return res.status(400).json({ message: 'สินค้านี้ปิดขายชั่วคราว' });
       }

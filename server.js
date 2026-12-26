@@ -3818,7 +3818,7 @@ async function initializeData() {
     {
       name: 'OW2 แพ็กเกจถาวร (Lifetime)',
       category: 'OW2',
-      price: 100,
+      price: 50,
       description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 อัปเดตฟรีตลอดชีพ (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
       badge: 'ถาวร',
       image: '/images/ow2.jpg',
@@ -3863,7 +3863,7 @@ async function initializeData() {
     {
       name: 'CS2 แพ็กเกจถาวร (Lifetime)',
       category: 'CS2',
-      price: 100,
+      price: 50,
       description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 อัปเดตฟรีตลอดชีพ (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
       badge: 'ถาวร',
       image: '/images/cs2.jpg',
@@ -3883,28 +3883,55 @@ async function initializeData() {
     console.log(`✅ เพิ่มสินค้าเชื่อมเว็บ Ticket (APEX/OW2/CS2) ใหม่จำนวน ${addedTicketProds} รายการเรียบร้อย!`);
   }
 
-  // 🔥 อัปเดต Macro External ให้เป็นเวอร์ชันถาวรล็อก HWID Key ราคา 100 บาท (เชื่อมเว็บ Ticket)
+  // 🔥 อัปเดต Macro External ให้เป็นเวอร์ชันถาวรล็อก HWID Key (เชื่อมเว็บ Ticket)
   const extProd = await Product.findOne({ name: { $regex: /macro\s*external/i } });
   const extDesc = 'ไฟล์ .exe พกพา ใช้งานผ่านเว็บ ปรับความแรง & Key On/Off อิสระ\nถาวรตลอดชีพ ระบบล็อก HWID Key รับไฟล์และคีย์อัตโนมัติผ่านเว็บ Ticket';
   if (extProd) {
-    if (extProd.price !== 100 || extProd.badge !== 'ถาวร • ล็อก Key') {
-      extProd.price = 100;
+    if (extProd.price !== 50 || extProd.badge !== 'ถาวร • ล็อก Key') {
+      extProd.price = 50;
       extProd.badge = 'ถาวร • ล็อก Key';
       extProd.description = extDesc;
       extProd.isCustomPrice = true;
       await extProd.save();
-      console.log('✅ อัปเดต Macro External เป็น 100 บาท (ถาวร • ล็อก Key) เรียบร้อย!');
+      console.log('✅ อัปเดต Macro External เป็น 50 บาท (โปรโมชั่น) เรียบร้อย!');
     }
   } else {
     await new Product({
       name: 'Macro External',
       category: 'PUBG PC',
-      price: 100,
+      price: 50,
       description: extDesc,
       badge: 'ถาวร • ล็อก Key',
       image: '/images/4.jpg',
       isCustomPrice: true
     }).save();
+  }
+
+  // 🔥 อัปเดตราคาโปรโมชั่นสินค้าในร้าน (รันครั้งเดียวไม่ทับราคาที่แอดมินแก้เองในอนาคต)
+  try {
+    const promoFlag = await SitePopup.findOne({ key: 'promo_prices_2026_12_26' }).lean();
+    if (!promoFlag) {
+      const promoUpdates = [
+        { filter: { name: { $regex: /fast\s*loot/i } }, price: 49 },
+        { filter: { name: { $regex: /macro\s*external/i } }, price: 50 },
+        { filter: { name: { $regex: /macro\s*allmouse|no\s*recoil/i } }, price: 89 },
+        { filter: { name: { $regex: /special\s*pack/i } }, price: 119 },
+        { filter: { name: { $regex: /apex\s*macro/i } }, price: 50 },
+        { filter: { name: { $regex: /^ow2.*(ถาวร|lifetime)/i } }, price: 50 },
+        { filter: { name: { $regex: /^cs2.*(ถาวร|lifetime)/i } }, price: 50 }
+      ];
+      for (const u of promoUpdates) {
+        await Product.updateMany(u.filter, { $set: { price: u.price, isCustomPrice: true } });
+      }
+      await SitePopup.findOneAndUpdate(
+        { key: 'promo_prices_2026_12_26' },
+        { key: 'promo_prices_2026_12_26', enabled: true, updatedAt: new Date() },
+        { upsert: true }
+      );
+      console.log('✅ อัปเดตราคาโปรโมชั่น (2026-12-26) ในฐานข้อมูลเรียบร้อย!');
+    }
+  } catch (e) {
+    console.warn('⚠️ Promo price migration warning:', e.message);
   }
 }
 

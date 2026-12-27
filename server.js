@@ -808,8 +808,7 @@ const XTRAXIA_DEFAULT_LOADER_URL = 'https://loader-xtraxia1.vercel.app/';
 const XTRAXIA_ALLOWED_IDS = new Set([
   'cmxvlmol202ohu8gcrxb44ac5', // Valorant | ONE CLICK ปลดแบน
   'cmxvl5i3h02nqu8gc5ghwlsc3', // ROBLOX | Roblox External
-  'cmxvj6xvy0203u8gce8pllvuf', // เกมอื่นๆ | PUBG (ฟังก์ชั่นเต็มระบบ)
-  'cmxvj2s2q01ryu8gcgpp0la5g'  // ROBLOX | POTASSIUM
+  'cmxvj6xvy0203u8gce8pllvuf'  // เกมอื่นๆ | PUBG (ฟังก์ชั่นเต็มระบบ)
 ]);
 const XTRAXIA_ONECLICK_URL = 'https://www.mediafire.com/file/2u46xkcxz8p817v/ONECLICK.licensed_%25284%2529.rar/file';
 const XTRAXIA_ROBLOX_EXT_URL = 'https://www.mediafire.com/file/0q1w8ckoydyu6u5/Roblox+external.rar/file';

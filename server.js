@@ -804,6 +804,15 @@ app.post('/api/checkin/claim', verifyToken, async (req, res) => {
 // ✅ เปิดขายสินค้า XTRAXIA ตามปกติ (ตั้งเป็น true หากต้องการพักขายชั่วคราว)
 const XTRAXIA_TEMP_OUT_OF_STOCK = false;
 const XTRAXIA_DEFAULT_LOADER_URL = 'https://loader-xtraxia1.vercel.app/';
+const XTRAXIA_ONECLICK_URL = 'https://www.mediafire.com/file/2u46xkcxz8p817v/ONECLICK.licensed_%25284%2529.rar/file';
+const XTRAXIA_ROBLOX_EXT_URL = 'https://www.mediafire.com/file/0q1w8ckoydyu6u5/Roblox+external.rar/file';
+
+function getXtraxiaDownloadOverride(name) {
+  const n = String(name || '').toLowerCase();
+  if (/one\s*click|ปลดแบน/.test(n)) return XTRAXIA_ONECLICK_URL;
+  if (/roblox\s*external/.test(n)) return XTRAXIA_ROBLOX_EXT_URL;
+  return '';
+}
 
 // 🔥 อัปเดตให้รองรับสต็อกของ 499K และ XTRAXIA ด้วย
 function computeXtraxiaProductStock(p) {
@@ -1950,6 +1959,7 @@ app.get('/api/orders', verifyToken, async (req, res) => {
       const resolvedDownload =
         (o.downloadUrl && String(o.downloadUrl).trim()) ||
         (p && p.downloadUrl ? String(p.downloadUrl).trim() : '') ||
+        getXtraxiaDownloadOverride(o.productName) ||
         (o.isXtraxia ? XTRAXIA_DEFAULT_LOADER_URL : '');
       return {
         ...o,
@@ -3712,8 +3722,14 @@ async function runSyncXtraxia() {
         existingProduct.costPrice = lowestCostPrice;
         existingProduct.apiStock = numericApiStock;
         const apiDlUrl = extractXtraxiaDownloadUrl(p);
-        if (!existingProduct.downloadUrl) {
+        const overrideDlUrl = getXtraxiaDownloadOverride(existingProduct.name);
+        if (overrideDlUrl) {
+          existingProduct.downloadUrl = overrideDlUrl;
+        } else if (!existingProduct.downloadUrl) {
           existingProduct.downloadUrl = apiDlUrl || XTRAXIA_DEFAULT_LOADER_URL;
+        }
+        if (/roblox\s*external/i.test(existingProduct.name) && !/รหัสแตกไฟล์/.test(existingProduct.description || '')) {
+          existingProduct.description = `${existingProduct.description || ''}\n• รหัสแตกไฟล์: 1`.trim();
         }
         await existingProduct.save();
         updatedCount++;
@@ -3947,6 +3963,34 @@ async function initializeData() {
     }
   } catch (e) {
     console.warn('⚠️ Promo price migration warning:', e.message);
+  }
+
+  // 🔥 ตั้งลิงก์ดาวน์โหลดเฉพาะสำหรับ ONE CLICK ปลดแบน และ Roblox External
+  try {
+    const oneClickProd = await Product.findOne({ name: { $regex: /one\s*click|ปลดแบน/i }, isXtraxia: true });
+    if (oneClickProd && oneClickProd.downloadUrl !== XTRAXIA_ONECLICK_URL) {
+      oneClickProd.downloadUrl = XTRAXIA_ONECLICK_URL;
+      await oneClickProd.save();
+      console.log('✅ ตั้งลิงก์ดาวน์โหลด ONE CLICK ปลดแบน เรียบร้อย!');
+    }
+    const robloxProd = await Product.findOne({ name: { $regex: /roblox\s*external/i }, isXtraxia: true });
+    if (robloxProd) {
+      let changed = false;
+      if (robloxProd.downloadUrl !== XTRAXIA_ROBLOX_EXT_URL) {
+        robloxProd.downloadUrl = XTRAXIA_ROBLOX_EXT_URL;
+        changed = true;
+      }
+      if (!/รหัสแตกไฟล์/.test(robloxProd.description || '')) {
+        robloxProd.description = `${robloxProd.description || ''}\n• รหัสแตกไฟล์: 1`.trim();
+        changed = true;
+      }
+      if (changed) {
+        await robloxProd.save();
+        console.log('✅ ตั้งลิงก์ดาวน์โหลด Roblox External (+ รหัสแตกไฟล์: 1) เรียบร้อย!');
+      }
+    }
+  } catch (e) {
+    console.warn('⚠️ Download override migration warning:', e.message);
   }
 }
 

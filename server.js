@@ -1968,11 +1968,20 @@ app.get('/api/orders', verifyToken, async (req, res) => {
 
     const enriched = orders.map(o => {
       const p = o.productId ? prodMap.get(String(o.productId)) : null;
-      const resolvedDownload =
-        (o.downloadUrl && String(o.downloadUrl).trim()) ||
-        (p && p.downloadUrl ? String(p.downloadUrl).trim() : '') ||
-        getXtraxiaDownloadOverride(o.productName) ||
-        (o.isXtraxia ? XTRAXIA_DEFAULT_LOADER_URL : '');
+      const overrideUrl = getXtraxiaDownloadOverride(o.productName);
+      const isPausedPubg = /pubg.*เต็มระบบ/i.test(o.productName || '') || (o.apiProductId && XTRAXIA_PAUSED_PRODUCT_IDS.has(String(o.apiProductId)));
+      let resolvedDownload = '';
+      if (!isPausedPubg) {
+        if (overrideUrl) {
+          resolvedDownload = overrideUrl;
+        } else {
+          const savedDl = (o.downloadUrl && String(o.downloadUrl).trim()) || (p && p.downloadUrl ? String(p.downloadUrl).trim() : '');
+          // ไม่แสดงลิงก์โหลดกลาง loader-xtraxia1.vercel.app สำหรับสินค้าที่ลบไปแล้วหรือไม่ได้กำหนดลิงก์เอง
+          if (savedDl && !savedDl.includes('loader-xtraxia1.vercel.app')) {
+            resolvedDownload = savedDl;
+          }
+        }
+      }
       return {
         ...o,
         downloadUrl: resolvedDownload,
@@ -3737,8 +3746,10 @@ async function runSyncXtraxia() {
         const overrideDlUrl = getXtraxiaDownloadOverride(existingProduct.name);
         if (overrideDlUrl) {
           existingProduct.downloadUrl = overrideDlUrl;
-        } else if (!existingProduct.downloadUrl) {
-          existingProduct.downloadUrl = apiDlUrl || XTRAXIA_DEFAULT_LOADER_URL;
+        } else if (apiDlUrl && !existingProduct.downloadUrl) {
+          existingProduct.downloadUrl = apiDlUrl;
+        } else if (String(existingProduct.downloadUrl || '').includes('loader-xtraxia1.vercel.app')) {
+          existingProduct.downloadUrl = '';
         }
         if (/roblox\s*external/i.test(existingProduct.name) && !/รหัสแตกไฟล์/.test(existingProduct.description || '')) {
           existingProduct.description = `${existingProduct.description || ''}\n• รหัสแตกไฟล์: 1`.trim();

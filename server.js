@@ -801,8 +801,9 @@ app.post('/api/checkin/claim', verifyToken, async (req, res) => {
   }
 });
 
-// ⏸️ ปิดขายสินค้า XTRAXIA ชั่วคราว (เปลี่ยนเป็น false เมื่อต้นทางเพิ่มลิงก์โหลดแล้ว เพื่อเปิดขายคืนทั้งหมดทันที)
-const XTRAXIA_TEMP_OUT_OF_STOCK = true;
+// ✅ เปิดขายสินค้า XTRAXIA ตามปกติ (ตั้งเป็น true หากต้องการพักขายชั่วคราว)
+const XTRAXIA_TEMP_OUT_OF_STOCK = false;
+const XTRAXIA_DEFAULT_LOADER_URL = 'https://loader-xtraxia1.vercel.app/';
 
 // 🔥 อัปเดตให้รองรับสต็อกของ 499K และ XTRAXIA ด้วย
 function computeXtraxiaProductStock(p) {
@@ -1008,6 +1009,22 @@ const handleDeleteProduct = async (req, res) => {
     if (!product) return res.status(404).json({ message: 'ไม่พบสินค้าที่ต้องการลบ' });
 
     await Product.findByIdAndDelete(req.params.id);
+
+    // 🔥 จำรหัสสินค้า XTRAXIA ที่แอดมินลบออก เพื่อไม่ให้ระบบซิงค์ดึงกลับมาอีก
+    if (product.isXtraxia && product.xtraxiaProductId) {
+      try {
+        await SitePopup.findOneAndUpdate(
+          { key: 'deleted_xtraxia_ids' },
+          {
+            $addToSet: { featuredProductIds: String(product.xtraxiaProductId) },
+            $set: { updatedAt: new Date() }
+          },
+          { upsert: true }
+        );
+      } catch (e) {
+        console.warn('⚠️ Save deleted_xtraxia_ids warning:', e.message);
+      }
+    }
 
     sendDiscordAlert("🗑️ ลบสินค้าออกจากระบบ!", `**สินค้า:** ${product.name}\n**หมวดหมู่:** ${product.category || '-'}\n**ราคาเดิม:** ฿${product.price}`, 15158332);
     io.emit('productDeleted', { productId: product._id, name: product.name });
@@ -1930,9 +1947,13 @@ app.get('/api/orders', verifyToken, async (req, res) => {
 
     const enriched = orders.map(o => {
       const p = o.productId ? prodMap.get(String(o.productId)) : null;
+      const resolvedDownload =
+        (o.downloadUrl && String(o.downloadUrl).trim()) ||
+        (p && p.downloadUrl ? String(p.downloadUrl).trim() : '') ||
+        (o.isXtraxia ? XTRAXIA_DEFAULT_LOADER_URL : '');
       return {
         ...o,
-        downloadUrl: (o.downloadUrl && String(o.downloadUrl).trim()) || (p && p.downloadUrl ? String(p.downloadUrl).trim() : ''),
+        downloadUrl: resolvedDownload,
         videoUrl: p && p.videoUrl ? String(p.videoUrl).trim() : ''
       };
     });
@@ -3691,27 +3712,14 @@ async function runSyncXtraxia() {
         existingProduct.costPrice = lowestCostPrice;
         existingProduct.apiStock = numericApiStock;
         const apiDlUrl = extractXtraxiaDownloadUrl(p);
-        if (apiDlUrl && !existingProduct.downloadUrl) existingProduct.downloadUrl = apiDlUrl;
+        if (!existingProduct.downloadUrl) {
+          existingProduct.downloadUrl = apiDlUrl || XTRAXIA_DEFAULT_LOADER_URL;
+        }
         await existingProduct.save();
         updatedCount++;
       } else {
-        const newProduct = new Product({
-          name: p.name || 'ไม่มีชื่อสินค้า',
-          description: (storeMatch && storeMatch.description) || p.description || 'คีย์ลิขสิทธิ์แท้ ส่งอัตโนมัติทันที 24 ชม.',
-          category: catName,
-          price: lowestSellPrice,
-          badge: p.badge || 'AUTO KEY',
-          image: resolvePermanentXtraxiaImage(p.image, storeMatch),
-          isXtraxia: true,
-          xtraxiaProductId: String(p.id),
-          xtraxiaAvailable: p.available !== false,
-          xtraxiaVariants: mappedVariants,
-          costPrice: lowestCostPrice,
-          apiStock: numericApiStock,
-          downloadUrl: extractXtraxiaDownloadUrl(p)
-        });
-        await newProduct.save();
-        addedCount++;
+        // ไม่ดึงสินค้า XTRAXIA ที่แอดมินลบออกไปแล้วกลับมาใหม่
+        continue;
       }
     }
 

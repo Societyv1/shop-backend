@@ -820,10 +820,16 @@ function getXtraxiaDownloadOverride(name) {
   return '';
 }
 
+// ⏸️ สินค้า XTRAXIA ที่พักขายชั่วคราว (ลบ ID ออกเพื่อเปิดขายคืนพร้อมสต็อกจริงทันที)
+const XTRAXIA_PAUSED_PRODUCT_IDS = new Set([
+  'cmxvj6xvy0203u8gce8pllvuf'  // เกมอื่นๆ | PUBG (ฟังก์ชั่นเต็มระบบ)
+]);
+
 // 🔥 อัปเดตให้รองรับสต็อกของ 499K และ XTRAXIA ด้วย
 function computeXtraxiaProductStock(p) {
   if (XTRAXIA_TEMP_OUT_OF_STOCK) return 0;
   if (!p || p.xtraxiaAvailable === false) return 0;
+  if (p.xtraxiaProductId && XTRAXIA_PAUSED_PRODUCT_IDS.has(String(p.xtraxiaProductId))) return 0;
   const variants = Array.isArray(p.xtraxiaVariants) ? p.xtraxiaVariants : [];
   const activeVariants = variants.filter(v => v && v.available !== false);
   if (activeVariants.length === 0) return 0;
@@ -2003,7 +2009,7 @@ app.post('/api/orders', verifyToken, async (req, res) => {
     let chosenXtraxiaVariant = null;
 
     if (product.isXtraxia) {
-      if (XTRAXIA_TEMP_OUT_OF_STOCK) {
+      if (XTRAXIA_TEMP_OUT_OF_STOCK || (product.xtraxiaProductId && XTRAXIA_PAUSED_PRODUCT_IDS.has(String(product.xtraxiaProductId)))) {
         return res.status(400).json({ message: 'สินค้านี้ปิดขายชั่วคราว (รออัปเดตไฟล์ดาวน์โหลดจากระบบต้นทาง)' });
       }
       if (product.xtraxiaAvailable === false) {

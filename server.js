@@ -804,6 +804,13 @@ app.post('/api/checkin/claim', verifyToken, async (req, res) => {
 // ✅ เปิดขายสินค้า XTRAXIA ตามปกติ (ตั้งเป็น true หากต้องการพักขายชั่วคราว)
 const XTRAXIA_TEMP_OUT_OF_STOCK = false;
 const XTRAXIA_DEFAULT_LOADER_URL = 'https://loader-xtraxia1.vercel.app/';
+// 📌 รายการสินค้า XTRAXIA ที่ร้านเลือกเก็บไว้เท่านั้น (บันทึก ณ 2026-12-27 — ห้ามดึงตัวอื่นที่ลบไปแล้วกลับมา)
+const XTRAXIA_ALLOWED_IDS = new Set([
+  'cmxvlmol202ohu8gcrxb44ac5', // Valorant | ONE CLICK ปลดแบน
+  'cmxvl5i3h02nqu8gc5ghwlsc3', // ROBLOX | Roblox External
+  'cmxvj6xvy0203u8gce8pllvuf', // เกมอื่นๆ | PUBG (ฟังก์ชั่นเต็มระบบ)
+  'cmxvj2s2q01ryu8gcgpp0la5g'  // ROBLOX | POTASSIUM
+]);
 const XTRAXIA_ONECLICK_URL = 'https://www.mediafire.com/file/2u46xkcxz8p817v/ONECLICK.licensed_%25284%2529.rar/file';
 const XTRAXIA_ROBLOX_EXT_URL = 'https://www.mediafire.com/file/0q1w8ckoydyu6u5/Roblox+external.rar/file';
 

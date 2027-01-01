@@ -3872,7 +3872,7 @@ async function initializeData() {
     {
       name: 'OW2 แพ็กเกจถาวร (Lifetime)',
       category: 'OW2',
-      price: 50,
+      price: 100,
       description: 'แพ็กเกจช่วยเล่นสำหรับ Overwatch 2 อัปเดตฟรีตลอดชีพ (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
       badge: 'ถาวร',
       image: '/images/ow2.jpg',
@@ -3917,7 +3917,7 @@ async function initializeData() {
     {
       name: 'CS2 แพ็กเกจถาวร (Lifetime)',
       category: 'CS2',
-      price: 50,
+      price: 100,
       description: 'แพ็กเกจช่วยเล่นสำหรับ Counter-Strike 2 อัปเดตฟรีตลอดชีพ (ระบบ License Key อัตโนมัติผ่านเว็บ Ticket)',
       badge: 'ถาวร',
       image: '/images/cs2.jpg',
@@ -3941,19 +3941,19 @@ async function initializeData() {
   const extProd = await Product.findOne({ name: { $regex: /macro\s*external/i } });
   const extDesc = 'ไฟล์ .exe พกพา ใช้งานผ่านเว็บ ปรับความแรง & Key On/Off อิสระ\nถาวรตลอดชีพ ระบบล็อก HWID Key รับไฟล์และคีย์อัตโนมัติผ่านเว็บ Ticket';
   if (extProd) {
-    if (extProd.price !== 50 || extProd.badge !== 'ถาวร • ล็อก Key') {
-      extProd.price = 50;
+    if (extProd.price !== 100 || extProd.badge !== 'ถาวร • ล็อก Key') {
+      extProd.price = 100;
       extProd.badge = 'ถาวร • ล็อก Key';
       extProd.description = extDesc;
       extProd.isCustomPrice = true;
       await extProd.save();
-      console.log('✅ อัปเดต Macro External เป็น 50 บาท (โปรโมชั่น) เรียบร้อย!');
+      console.log('✅ อัปเดต Macro External เป็น 100 บาท (ราคาปกติ) เรียบร้อย!');
     }
   } else {
     await new Product({
       name: 'Macro External',
       category: 'PUBG PC',
-      price: 50,
+      price: 100,
       description: extDesc,
       badge: 'ถาวร • ล็อก Key',
       image: '/images/4.jpg',
@@ -3961,31 +3961,31 @@ async function initializeData() {
     }).save();
   }
 
-  // 🔥 อัปเดตราคาโปรโมชั่นสินค้าในร้าน (รันครั้งเดียวไม่ทับราคาที่แอดมินแก้เองในอนาคต)
+  // 🔥 คืนราคาปกติหลังหมดโปรโมชั่น (รันครั้งเดียวไม่ทับราคาที่แอดมินแก้เองในอนาคต)
   try {
-    const promoFlag = await SitePopup.findOne({ key: 'promo_prices_2026_12_26' }).lean();
-    if (!promoFlag) {
-      const promoUpdates = [
+    const regularFlag = await SitePopup.findOne({ key: 'regular_prices_2027_01_01' }).lean();
+    if (!regularFlag) {
+      const regularUpdates = [
         { filter: { name: { $regex: /fast\s*loot/i } }, price: 49 },
-        { filter: { name: { $regex: /macro\s*external/i } }, price: 50 },
-        { filter: { name: { $regex: /macro\s*allmouse|no\s*recoil/i } }, price: 89 },
-        { filter: { name: { $regex: /special\s*pack/i } }, price: 119 },
-        { filter: { name: { $regex: /apex\s*macro/i } }, price: 50 },
-        { filter: { name: { $regex: /^ow2.*(ถาวร|lifetime)/i } }, price: 50 },
-        { filter: { name: { $regex: /^cs2.*(ถาวร|lifetime)/i } }, price: 50 }
+        { filter: { name: { $regex: /macro\s*external/i } }, price: 100 },
+        { filter: { name: { $regex: /macro\s*allmouse|no\s*recoil/i } }, price: 159 },
+        { filter: { name: { $regex: /special\s*pack/i } }, price: 189 },
+        { filter: { name: { $regex: /apex\s*macro/i } }, price: 100 },
+        { filter: { name: { $regex: /^ow2.*(ถาวร|lifetime)/i } }, price: 100 },
+        { filter: { name: { $regex: /^cs2.*(ถาวร|lifetime)/i } }, price: 100 }
       ];
-      for (const u of promoUpdates) {
+      for (const u of regularUpdates) {
         await Product.updateMany(u.filter, { $set: { price: u.price, isCustomPrice: true } });
       }
       await SitePopup.findOneAndUpdate(
-        { key: 'promo_prices_2026_12_26' },
-        { key: 'promo_prices_2026_12_26', enabled: true, updatedAt: new Date() },
+        { key: 'regular_prices_2027_01_01' },
+        { key: 'regular_prices_2027_01_01', enabled: true, updatedAt: new Date() },
         { upsert: true }
       );
-      console.log('✅ อัปเดตราคาโปรโมชั่น (2026-12-26) ในฐานข้อมูลเรียบร้อย!');
+      console.log('✅ คืนราคาปกติ (2027-01-01) ในฐานข้อมูลเรียบร้อย!');
     }
   } catch (e) {
-    console.warn('⚠️ Promo price migration warning:', e.message);
+    console.warn('⚠️ Regular price migration warning:', e.message);
   }
 
   // 🔥 ตั้งลิงก์ดาวน์โหลดเฉพาะสำหรับ ONE CLICK ปลดแบน และ Roblox External
